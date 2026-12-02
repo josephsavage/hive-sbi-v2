@@ -25,22 +25,45 @@ now calls `hold_off_after_block_limit` on a rejection, and the next broadcast
 waits `BLOCK_LIMIT_HOLD_OFF` (6 seconds, two blocks). The rejected row still
 settles as FAILURE and re-issues next cycle.
 
-### An error before the broadcast settles the row as FAILURE
+### A transient error before the broadcast settles the row as FAILURE
 
 An error from a lookup (for example a Hive Engine API timeout) happens before any
 operation is signed. Before this change, its text carried no proof of
 non-inclusion. A pik or Pending Balance Conversion row therefore stayed PENDING
 and blocked that member's dividends until an operator cleared it. `TokenIssuer`
-now raises `NotBroadcastError` for such an error. Its message starts with
-`NEVER_BROADCAST_PREFIX` (`HSBI_NEVER_BROADCAST: `), and `never_reached_chain`
-accepts that prefix at the start of a message only. `record_broadcast_error`
-fails the row at once, and the next-cycle sweep fails any row that still carries
-the prefix. The next cycle re-issues a failed pik, Pending Balance Conversion or
-Management row.
+now raises `NotBroadcastError` for a transient lookup error. Its message starts
+with `NEVER_BROADCAST_PREFIX` (`HSBI_NEVER_BROADCAST: `), and
+`never_reached_chain` accepts that prefix at the start of a message only.
+`record_broadcast_error` fails the row at once, and the next-cycle sweep fails
+any row that still carries the prefix. The next cycle re-issues a failed pik,
+Pending Balance Conversion or Management row.
+
+`hivesbi.issue.is_transient_lookup_error` decides which lookup errors are
+transient. It follows the `raise ... from` chain and accepts these errors:
+
+- transport errors: `httpx.HTTPError`, `TimeoutError`, `ConnectionError`;
+- retry exhaustion: nectarengine `RPCErrorDoRetry`, the endpoint pool's
+  `RuntimeError("All configured Hive Engine nodes are temporarily unavailable...")`,
+  and hive-nectar `RPCConnection`, `RPCErrorDoRetry`, `NumRetriesReached`,
+  `CallRetriesReached`, `WorkingNodeMissing` and `TimeoutException`;
+- an `RPCError` from either library whose text starts with `Not Extended` or
+  `Client returned invalid format. Expected JSON!`.
+
+A permanent lookup error passes unchanged. Examples are `MaxSupplyReached`,
+`TokenIssueNotPermitted`, `TokenDoesNotExists`, `InvalidTokenAmount` and
+`AccountDoesNotExistsException`. Any unknown error class also passes unchanged.
+Such a row stays PENDING, and `ALERT: stuck PENDING issuance` reports it after
+6 hours. Without this rule, a permanent error would add one silent FAILURE row
+for every member in every cycle. The lead developer ruled this on 2026-12-02.
 
 An error at or after the `custom_json` call passes unchanged. A timeout there can
 still be on chain, so its row stays PENDING and `ALERT: stuck PENDING issuance`
 reports it after 6 hours, as before.
+
+The check fails closed. `TokenIssuer._engine_call` labels an error only when the
+engine wallet's `custom_json` is the gate. Without the gate, the flag cannot
+prove that no broadcast ran, so every error passes unchanged. A test now builds
+`TokenIssuer` through `__init__` and checks that `__init__` installs the gate.
 
 ### A Unit Conversion row stays PENDING on every error
 
@@ -53,6 +76,11 @@ never-broadcast error. Before this change, a block-limit rejection settled the
 row as FAILURE. `fail_pending_with_proven_non_inclusion` skips Unit Conversion
 rows. The stuck-row alert reports such a row after 6 hours, and an operator
 settles it.
+
+The operator never marks a Unit Conversion row FAILURE. If the recipient holds no
+matching issuance, the operator issues the row's units by hand and marks the row
+SUCCESS with that transaction's `trx_id`. `warn_stuck_pending` appends this
+instruction (`UNIT_CONVERSION_ALERT_ACTION`) to every Unit Conversion alert line.
 
 ## LasseCash companion vote (`hsbi_lassecash_vote.py`)
 

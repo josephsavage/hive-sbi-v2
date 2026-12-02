@@ -107,10 +107,12 @@ BLOCK_LIMIT_MARKER = "HIVE_CUSTOM_OP_BLOCK_LIMIT"
 NEVER_REACHED_CHAIN_MARKERS = (BLOCK_LIMIT_MARKER,)
 
 
-# hivesbi.issue.TokenIssuer starts an error message with this prefix when the
-# error was raised before custom_json was called: in the Hive Engine token
-# lookup or the recipient account lookup. No operation was signed, so none can
-# reach the chain. The check is a prefix check, not a
+# hivesbi.issue.TokenIssuer starts an error message with this prefix when a
+# transient error was raised before custom_json was called: in the Hive Engine
+# token lookup or the recipient account lookup. No operation was signed, so none
+# can reach the chain. A permanent lookup error gets no prefix, so its row stays
+# PENDING and alerts (hivesbi.issue.is_transient_lookup_error). The check is a
+# prefix check, not a
 # substring check, because a node error can echo operation text such as a memo,
 # and only TokenIssuer writes this prefix at the start of a message.
 NEVER_BROADCAST_PREFIX = "HSBI_NEVER_BROADCAST: "
