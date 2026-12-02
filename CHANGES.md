@@ -27,19 +27,32 @@ settles as FAILURE and re-issues next cycle.
 
 ### An error before the broadcast settles the row as FAILURE
 
-An error from a lookup (for example a Hive Engine API timeout), or from building
-the default issuer on the Unit Conversion path, happens before any operation is
-signed. Before this change, its text carried no proof of non-inclusion, so the
-write-ahead row stayed PENDING and blocked that member's dividends until an
-operator cleared it. `TokenIssuer` now raises `NotBroadcastError` for such an
-error. Its message starts with `NEVER_BROADCAST_PREFIX`
-(`HSBI_NEVER_BROADCAST: `), and `never_reached_chain` accepts that prefix at the
-start of a message only. `record_broadcast_error` fails the row at once, and the
-next-cycle sweep fails any row that still carries the prefix.
+An error from a lookup (for example a Hive Engine API timeout) happens before any
+operation is signed. Before this change, its text carried no proof of
+non-inclusion. A pik or Pending Balance Conversion row therefore stayed PENDING
+and blocked that member's dividends until an operator cleared it. `TokenIssuer`
+now raises `NotBroadcastError` for such an error. Its message starts with
+`NEVER_BROADCAST_PREFIX` (`HSBI_NEVER_BROADCAST: `), and `never_reached_chain`
+accepts that prefix at the start of a message only. `record_broadcast_error`
+fails the row at once, and the next-cycle sweep fails any row that still carries
+the prefix. The next cycle re-issues a failed pik, Pending Balance Conversion or
+Management row.
 
 An error at or after the `custom_json` call passes unchanged. A timeout there can
 still be on chain, so its row stays PENDING and `ALERT: stuck PENDING issuance`
 reports it after 6 hours, as before.
+
+### A Unit Conversion row stays PENDING on every error
+
+Nothing re-issues a Unit Conversion, because the source transfer op is never
+reprocessed, and the sender's units are already debited. A FAILURE row would
+leave the member unpaid, and `warn_stuck_pending` reads only PENDING rows, so no
+alert would print. `hivesbi.parse_hist_op.issue_unit_conversion` now records
+every error with `record_pending_error`, including a block-limit rejection and a
+never-broadcast error. Before this change, a block-limit rejection settled the
+row as FAILURE. `fail_pending_with_proven_non_inclusion` skips Unit Conversion
+rows. The stuck-row alert reports such a row after 6 hours, and an operator
+settles it.
 
 ## LasseCash companion vote (`hsbi_lassecash_vote.py`)
 

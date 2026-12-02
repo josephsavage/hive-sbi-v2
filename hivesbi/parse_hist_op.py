@@ -14,11 +14,12 @@ from nectar.utils import (
 )
 
 from hivesbi.issuance_log import (
+    UNIT_CONVERSION_RATIONALE,
     has_issuance_for_source,
     insert_pending_issuance as _insert_pending_token_issuance,
     issue_trx_id as _issue_trx_id,
     mark_issuance_success as _mark_token_issuance_success,
-    record_broadcast_error as _record_token_issuance_error,
+    record_pending_error as _record_token_issuance_pending_error,
 )
 from hivesbi.issue import TokenIssuer, issue_default_tokens
 from hivesbi.memo_parser import MemoParser
@@ -26,7 +27,31 @@ from hivesbi.settings import get_runtime
 
 log = logging.getLogger(__name__)
 
-UNIT_CONVERSION_RATIONALE = "Unit Conversion"
+
+def issue_unit_conversion(db2, log_id, recipient, units):
+    """Broadcast a Unit Conversion issuance and settle its write-ahead row.
+
+    Nothing retries a Unit Conversion, because the source transfer op is never
+    reprocessed. A FAILURE row would leave the member's converted units unpaid
+    and raise no alert. So every error keeps the row PENDING, also an error
+    that proves the broadcast never reached the chain. warn_stuck_pending in
+    hsbi_token_snapshot reports the row after STUCK_PENDING_AGE, and an
+    operator settles it. Returns the resulting status.
+    """
+    try:
+        tx = issue_default_tokens(recipient, units)
+        trx_id = _issue_trx_id(tx)
+    except Exception as e:
+        log.exception(
+            "Failed to issue default tokens for %s (%s units)", recipient, units
+        )
+        with db2.engine.begin() as conn:
+            _record_token_issuance_pending_error(conn, log_id, str(e))
+        return "PENDING"
+    log.info("Issued %d HSBI tokens to %s", units, recipient)
+    with db2.engine.begin() as conn:
+        _mark_token_issuance_success(conn, log_id, trx_id)
+    return "SUCCESS"
 
 
 class ParseAccountHist(list):
@@ -753,21 +778,9 @@ class ParseAccountHist(list):
                             f"[PointTransfer] Issuing default tokens: source_trx_id={trx_id} "
                             f"recipient={token_recipient} units={transferable_units}"
                         )
-                        try:
-                            tx = issue_default_tokens(token_recipient, transferable_units)
-                            issue_trx_id = _issue_trx_id(tx)
-                        except Exception as e:
-                            log.exception(
-                                "Failed to issue default tokens for %s (%s units)",
-                                token_recipient,
-                                transferable_units,
-                            )
-                            with db2.engine.begin() as conn:
-                                _record_token_issuance_error(conn, log_id, str(e))
-                        else:
-                            log.info("Issued %d HSBI tokens to %s", transferable_units, sender)
-                            with db2.engine.begin() as conn:
-                                _mark_token_issuance_success(conn, log_id, issue_trx_id)
+                        issue_unit_conversion(
+                            db2, log_id, token_recipient, transferable_units
+                        )
 
                 # Refund any excess units if any
                 if refunded_units > 0:

@@ -93,6 +93,10 @@ def calculate_management_issue_amount(outstanding, management_issued):
 #   fail_pending_with_proven_non_inclusion applies that same test to rows already
 #       stuck. One read and a keyed update, no network.
 #
+# Neither one applies to Unit Conversion. Nothing re-issues it, so a FAILURE row
+# would leave the member unpaid with no alert. hivesbi.parse_hist_op records
+# every Unit Conversion error with record_pending_error, and the sweep skips it.
+#
 # What survives both is a row whose error does not prove its own fate - a
 # timeout, a transport failure, a process that died mid-flight. Nothing settles
 # those automatically: warn_stuck_pending announces them and an operator decides.

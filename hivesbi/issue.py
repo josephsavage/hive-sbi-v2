@@ -89,10 +89,12 @@ class NotBroadcastError(RuntimeError):
     """An issue or engine transfer failed before its custom_json was called.
 
     The message starts with NEVER_BROADCAST_PREFIX, so record_broadcast_error
-    and the next-cycle sweep settle the write-ahead row as FAILURE. Without the
-    prefix, a Hive Engine API timeout during the token lookup held the row
-    PENDING, and the row blocked that member's dividends until an operator
-    cleared it.
+    and the next-cycle sweep settle a pik, Pending Balance Conversion or
+    Management row as FAILURE, and the next cycle re-issues it. Without the prefix, a Hive Engine
+    API timeout during the token lookup held the row PENDING, and the row
+    blocked that member's dividends until an operator cleared it. A Unit
+    Conversion row stays PENDING on every error, because nothing re-issues it
+    (hivesbi.parse_hist_op.issue_unit_conversion).
     """
 
     def __init__(self, cause: BaseException) -> None:
@@ -255,13 +257,7 @@ def get_default_token_issuer() -> "TokenIssuer":
 def issue_default_tokens(recipient: str, amount: float) -> dict:
     """Issue default HSBIDAO tokens using the cached issuer."""
 
-    # The Unit Conversion path builds the issuer here, inside its write-ahead
-    # try block. A construction error (key read, node connect, account fetch)
-    # happens before any broadcast, so it carries the never-broadcast prefix.
-    try:
-        issuer = get_default_token_issuer()
-    except Exception as e:
-        raise NotBroadcastError(e) from e
+    issuer = get_default_token_issuer()
     return issuer.issue(recipient, amount)
 
 

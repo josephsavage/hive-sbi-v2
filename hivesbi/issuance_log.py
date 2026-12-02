@@ -16,6 +16,11 @@ from datetime import datetime, timezone
 PENDING_TRX_PLACEHOLDER = "PENDING"
 UNCAPTURED_TRX_PLACEHOLDER = "N/A"
 
+# hivesbi.parse_hist_op issues this rationale. Nothing retries a Unit Conversion,
+# because the source transfer op is never reprocessed, so its rows never settle
+# as FAILURE automatically (see fail_pending_with_proven_non_inclusion).
+UNIT_CONVERSION_RATIONALE = "Unit Conversion"
+
 
 def utcnow():
     return datetime.now(timezone.utc)
@@ -104,8 +109,8 @@ NEVER_REACHED_CHAIN_MARKERS = (BLOCK_LIMIT_MARKER,)
 
 # hivesbi.issue.TokenIssuer starts an error message with this prefix when the
 # error was raised before custom_json was called: in the Hive Engine token
-# lookup, the recipient account lookup, or the issuer construction. No operation
-# was signed, so none can reach the chain. The check is a prefix check, not a
+# lookup or the recipient account lookup. No operation was signed, so none can
+# reach the chain. The check is a prefix check, not a
 # substring check, because a node error can echo operation text such as a memo,
 # and only TokenIssuer writes this prefix at the start of a message.
 NEVER_BROADCAST_PREFIX = "HSBI_NEVER_BROADCAST: "
@@ -169,6 +174,12 @@ def fail_pending_with_proven_non_inclusion(conn):
     member would lose the tokens and the log would deny they were ever issued.
     The guard makes the transition PENDING -> FAILURE and nothing else.
 
+    Unit Conversion rows are skipped. The next cycle re-issues a pik, Pending
+    Balance Conversion or Management FAILURE row from its balance or its cap.
+    Nothing re-issues a Unit Conversion, so a FAILURE row there leaves the
+    member's converted units unpaid and raises no alert. A PENDING row reaches
+    warn_stuck_pending, and an operator settles it.
+
     Returns the number of rows actually failed, straight from the UPDATE, so a
     row that settled underneath is reported as not-failed rather than counted.
     """
@@ -179,7 +190,9 @@ def fail_pending_with_proven_non_inclusion(conn):
         """
         SELECT id, error_message FROM token_issuance_log
         WHERE status = 'PENDING' AND error_message IS NOT NULL
-        """
+          AND (rationale IS NULL OR rationale <> %s)
+        """,
+        (UNIT_CONVERSION_RATIONALE,),
     ).fetchall()
 
     doomed = [row[0] for row in rows if never_reached_chain(row[1])]
