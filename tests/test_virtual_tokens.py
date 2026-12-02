@@ -28,6 +28,7 @@ from hsbi_check_delegation import (
 )
 import hivesbi.issue as issue_module
 from hivesbi.issuance_log import (
+    NEVER_BROADCAST_PREFIX,
     fail_pending_with_proven_non_inclusion,
     has_issuance_for_source,
     never_reached_chain,
@@ -160,6 +161,16 @@ class PureLogicTests(unittest.TestCase):
                 "HIVE_CUSTOM_OP_BLOCK_LIMIT: Account hivesbi already submitted 5 "
                 "custom json operation(s) this block."
             )
+        )
+
+    def test_never_broadcast_prefix_counts_only_at_the_start(self):
+        # TokenIssuer writes the prefix at the start of its own message. A node
+        # error can echo operation text, so the prefix elsewhere proves nothing.
+        self.assertTrue(
+            never_reached_chain(f"{NEVER_BROADCAST_PREFIX}ReadTimeout: engine API")
+        )
+        self.assertFalse(
+            never_reached_chain(f"Read timed out; memo={NEVER_BROADCAST_PREFIX}x")
         )
 
     def test_no_chain_history_client_is_reachable(self):
@@ -683,6 +694,47 @@ class StuckPendingRecoveryTests(DBTestCase):
         # The proof stays on the row as the diagnostic record of why it failed.
         self.assertIn("HIVE_CUSTOM_OP_BLOCK_LIMIT", row[1])
 
+    def test_lookup_error_before_broadcast_fails_the_row_immediately(self):
+        # The stuck batch an operator cleared by hand: a lookup error before
+        # custom_json held every row PENDING. NotBroadcastError carries the
+        # prefix, so the row fails now and the next cycle pays the member.
+        self.x(
+            "INSERT INTO tokenholders (member_name, pik) VALUES (%s, %s) "
+            "ON DUPLICATE KEY UPDATE pik = VALUES(pik)",
+            (T_PIK, Decimal("2.500")),
+        )
+        error = str(issue_module.NotBroadcastError(TimeoutError("engine API")))
+        issue_balance_tokens(FakeDB2(self.conn), FakeIssuer(fail=True, error=error), "pik")
+
+        row = self.x(
+            "SELECT status, trx_id FROM token_issuance_log "
+            "WHERE recipient = %s AND rationale = 'pik' ORDER BY id DESC",
+            (T_PIK,),
+        ).fetchone()
+        self.assertEqual(row[0], "FAILURE")
+        self.assertEqual(row[1], "N/A")
+
+        retry_issuer = FakeIssuer(trx_id="chain_retry_ok")
+        issue_balance_tokens(FakeDB2(self.conn), retry_issuer, "pik")
+        self.assertEqual(retry_issuer.calls, [(T_PIK, 2.5)])
+
+    def test_sweep_fails_stuck_rows_that_carry_the_never_broadcast_prefix(self):
+        now = datetime.now(timezone.utc)
+        stuck_id = self._pending(
+            T_HOLDER,
+            Decimal("1.234"),
+            "Pending Balance Conversion",
+            now - timedelta(hours=1),
+            f"{NEVER_BROADCAST_PREFIX}ReadTimeout: engine API",
+        )
+        self.assertEqual(fail_pending_with_proven_non_inclusion(self.conn), 1)
+        self.assertEqual(
+            self.x(
+                "SELECT status FROM token_issuance_log WHERE id = %s", (stuck_id,)
+            ).fetchone()[0],
+            "FAILURE",
+        )
+
     def test_sweep_leaves_rows_that_carry_no_proof_of_their_fate(self):
         # A timeout may have landed, and a row with no error at all died between
         # the write-ahead insert and either outcome write. Neither proves anything,
@@ -842,8 +894,12 @@ class BroadcastThrottleTests(unittest.TestCase):
         caller — and on Linux, where time.monotonic() is boot-relative, that can
         be a genuine multi-second sleep inside the test process.
         """
-        issue_module._last_broadcast_started.pop(account, None)
-        self.addCleanup(issue_module._last_broadcast_started.pop, account, None)
+        for state in (
+            issue_module._last_broadcast_started,
+            issue_module._hold_off_until,
+        ):
+            state.pop(account, None)
+            self.addCleanup(state.pop, account, None)
 
     def test_consecutive_broadcasts_are_spaced_by_the_minimum_interval(self):
         account = "zz_throttle_acct"
@@ -867,63 +923,97 @@ class BroadcastThrottleTests(unittest.TestCase):
             issue_module.throttle_broadcast(account)
         slept.assert_not_called()
 
-    # --- the throttle is only worth anything if the broadcast paths call it ----
-    #
-    # The tests above prove throttle_broadcast spaces its own calls. They say
-    # nothing about whether anything invokes it, so deleting the call from
-    # TokenIssuer.issue left the whole suite green while restoring the stall this
-    # work was opened for. These pin the call sites instead.
+    def test_hold_off_delays_the_next_broadcast_past_the_interval(self):
+        # A block-limit rejection means 5 ops still wait in the pending pool.
+        # The next broadcast waits BLOCK_LIMIT_HOLD_OFF from the rejection, not
+        # BROADCAST_MIN_INTERVAL from the last start.
+        account = "zz_throttle_hold"
+        self._isolate_throttle_state(account)
+        sleeps = []
+        # Clock reads: stamp the first broadcast, set the hold-off, measure the
+        # wait, stamp the second broadcast.
+        clock = iter([100.0, 100.5, 100.6, 106.5])
+        with patch.object(issue_module.time, "sleep", side_effect=sleeps.append):
+            with patch.object(issue_module.time, "monotonic", lambda: next(clock)):
+                issue_module.throttle_broadcast(account)
+                issue_module.hold_off_after_block_limit(account)
+                issue_module.throttle_broadcast(account)
+        self.assertEqual([round(s, 3) for s in sleeps], [5.9])
 
-    def _bare_issuer(self, account, log):
-        """A TokenIssuer with __init__ skipped.
+    # --- the gate is only worth anything if the broadcast paths pass through it --
+    #
+    # The tests above prove throttle_broadcast spaces its own calls. These pin
+    # where it runs: at the custom_json call, after nectarengine's lookups. A
+    # throttle ahead of the lookups let a slow lookup and then fast lookups put
+    # several broadcasts in one block.
+
+    def _bare_issuer(self, account, log, lookup_error=None, chain_error=None):
+        """A TokenIssuer with __init__ skipped and fake wallets.
 
         Constructing one for real reads the active key out of the database,
-        connects Hive and fetches the account — none of which is what is under
-        test here. Only the broadcast methods and the attributes they touch are
-        needed, so the object is built directly and the two wallets record the
-        order they were called in.
+        connects Hive and fetches the account. The fake engine wallet does what
+        nectarengine does: a lookup first, then `blockchain.custom_json`. The
+        gate is installed on the fake Hive instance the same way __init__ does.
         """
         issuer = issue_module.TokenIssuer.__new__(issue_module.TokenIssuer)
         issuer.account_name = account
         issuer.token_symbol = "HSBIDAO"
 
-        class _Recorder:
-            def __init__(self, label):
-                self._label = label
+        class _FakeHive:
+            def custom_json(self, *args, **kwargs):
+                log.append("custom_json")
+                if chain_error is not None:
+                    raise RuntimeError(chain_error)
+                return {"trx_id": "chain_throttle_test"}
+
+        issuer.hive = _FakeHive()
+        issuer._install_broadcast_gate()
+
+        class _FakeEngineWallet:
+            def _lookup_then_broadcast(self):
+                log.append("lookup")
+                if lookup_error is not None:
+                    raise lookup_error
+                return issuer.hive.custom_json("ssc-mainnet-hive", {})
 
             def issue(self, *args, **kwargs):
-                log.append(self._label)
-                return {"trx_id": "chain_throttle_test"}
+                return self._lookup_then_broadcast()
 
             def transfer(self, *args, **kwargs):
-                log.append(self._label)
+                return self._lookup_then_broadcast()
+
+        class _FakeHiveAccount:
+            def transfer(self, *args, **kwargs):
+                log.append("base_chain")
                 return {"trx_id": "chain_throttle_test"}
 
-        issuer.engine_wallet = _Recorder("engine")
-        issuer.hive_account = _Recorder("base_chain")
+        issuer.engine_wallet = _FakeEngineWallet()
+        issuer.hive_account = _FakeHiveAccount()
         return issuer
 
-    def test_issue_paces_before_it_broadcasts(self):
+    def _record_throttle(self, log):
+        return patch.object(
+            issue_module,
+            "throttle_broadcast",
+            side_effect=lambda a: log.append(("throttle", a)),
+        )
+
+    def test_issue_paces_at_custom_json_after_the_lookups(self):
         account = "zz_throttle_issue"
         log = []
         issuer = self._bare_issuer(account, log)
-        with patch.object(
-            issue_module, "throttle_broadcast", side_effect=lambda a: log.append(("throttle", a))
-        ):
+        with self._record_throttle(log):
             issuer.issue("zz_recipient", 1.5)
-        # Paced, and paced BEFORE the op goes out — throttling afterwards would
-        # let the whole loop broadcast into one block and then sleep.
-        self.assertEqual(log, [("throttle", account), "engine"])
+        # Paced after the lookup and before the op goes out.
+        self.assertEqual(log, ["lookup", ("throttle", account), "custom_json"])
 
-    def test_engine_transfer_paces_before_it_broadcasts(self):
+    def test_engine_transfer_paces_at_custom_json_after_the_lookups(self):
         account = "zz_throttle_engine_xfer"
         log = []
         issuer = self._bare_issuer(account, log)
-        with patch.object(
-            issue_module, "throttle_broadcast", side_effect=lambda a: log.append(("throttle", a))
-        ):
+        with self._record_throttle(log):
             issuer.transfer("zz_recipient", 1.5, asset_symbol="HSBIDAO")
-        self.assertEqual(log, [("throttle", account), "engine"])
+        self.assertEqual(log, ["lookup", ("throttle", account), "custom_json"])
 
     def test_base_chain_transfer_is_not_paced(self):
         # HIVE/HBD transfers are not custom_json and carry no per-block limit.
@@ -932,9 +1022,7 @@ class BroadcastThrottleTests(unittest.TestCase):
         account = "zz_throttle_base_xfer"
         log = []
         issuer = self._bare_issuer(account, log)
-        with patch.object(
-            issue_module, "throttle_broadcast", side_effect=lambda a: log.append(("throttle", a))
-        ):
+        with self._record_throttle(log):
             issuer.transfer("zz_recipient", 0.001, asset_symbol="HIVE")
         self.assertEqual(log, ["base_chain"])
 
@@ -950,9 +1038,68 @@ class BroadcastThrottleTests(unittest.TestCase):
             with patch.object(issue_module.time, "monotonic", lambda: next(clock)):
                 self._bare_issuer(account, log).issue("zz_recipient", 1.0)
                 self._bare_issuer(account, log).issue("zz_recipient", 1.0)
-        self.assertEqual(log, ["engine", "engine"])
+        self.assertEqual(log, ["lookup", "custom_json"] * 2)
         slept.assert_called_once()
         self.assertAlmostEqual(slept.call_args[0][0], 0.8, places=3)
+
+    def test_lookup_error_is_marked_as_never_broadcast(self):
+        # A Hive Engine API timeout in the token lookup happens before any
+        # operation is signed. The prefix lets record_broadcast_error fail the
+        # row, so the member is paid next cycle instead of blocked.
+        account = "zz_throttle_lookup_err"
+        log = []
+        issuer = self._bare_issuer(
+            account, log, lookup_error=TimeoutError("engine API read timed out")
+        )
+        with self._record_throttle(log):
+            with self.assertRaises(issue_module.NotBroadcastError) as caught:
+                issuer.issue("zz_recipient", 1.0)
+        self.assertEqual(log, ["lookup"])
+        message = str(caught.exception)
+        self.assertTrue(message.startswith(NEVER_BROADCAST_PREFIX), message)
+        self.assertIn("TimeoutError: engine API read timed out", message)
+        self.assertTrue(never_reached_chain(message))
+
+    def test_error_from_custom_json_passes_unchanged(self):
+        # A timeout at the broadcast can still be on chain. The gate must not
+        # mark it as never broadcast, or the next cycle mints the tokens twice.
+        account = "zz_throttle_chain_err"
+        self._isolate_throttle_state(account)
+        log = []
+        issuer = self._bare_issuer(account, log, chain_error="Read timed out")
+        with self.assertRaises(RuntimeError) as caught:
+            issuer.issue("zz_recipient", 1.0)
+        self.assertNotIsInstance(caught.exception, issue_module.NotBroadcastError)
+        self.assertFalse(never_reached_chain(str(caught.exception)))
+        self.assertNotIn(account, issue_module._hold_off_until)
+
+    def test_block_limit_rejection_sets_the_hold_off(self):
+        account = "zz_throttle_block_limit"
+        self._isolate_throttle_state(account)
+        log = []
+        issuer = self._bare_issuer(
+            account, log, chain_error=StuckPendingRecoveryTests.BLOCK_LIMIT_ERROR
+        )
+        with self._record_throttle(log):
+            with self.assertRaises(RuntimeError) as caught:
+                issuer.issue("zz_recipient", 1.0)
+        # The rejection passes unchanged: its own text already proves it.
+        self.assertNotIsInstance(caught.exception, issue_module.NotBroadcastError)
+        self.assertIn(account, issue_module._hold_off_until)
+
+    def test_default_issuer_construction_error_is_marked_as_never_broadcast(self):
+        # The Unit Conversion path builds the cached issuer inside its
+        # write-ahead try block, so a key read or node connect error lands on a
+        # PENDING row. Nothing was signed, so the row may fail.
+        saved = issue_module._default_issuer
+        issue_module._default_issuer = None
+        self.addCleanup(setattr, issue_module, "_default_issuer", saved)
+        with patch.object(
+            issue_module, "TokenIssuer", side_effect=ValueError("no active key")
+        ):
+            with self.assertRaises(issue_module.NotBroadcastError) as caught:
+                issue_module.issue_default_tokens("zz_recipient", 1.0)
+        self.assertTrue(never_reached_chain(str(caught.exception)))
 
 
 class DefaultIssuerCacheTests(unittest.TestCase):

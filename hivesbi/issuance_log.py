@@ -95,11 +95,20 @@ def record_pending_error(conn, log_id, error_message):
 # deterministically before inclusion. Anything ambiguous — timeouts, transport
 # failures, dropped connections, unknown errors — must stay PENDING, because
 # failing a row that did reach the chain re-issues tokens that already exist.
-NEVER_REACHED_CHAIN_MARKERS = (
-    # Hive caps an account at 5 custom_json operations per block. The 6th is
-    # asserted away when the node applies it, so it is never included.
-    "HIVE_CUSTOM_OP_BLOCK_LIMIT",
-)
+# Hive caps an account at 5 custom_json operations per block. The 6th is
+# asserted away when the node applies it, so it is never included.
+BLOCK_LIMIT_MARKER = "HIVE_CUSTOM_OP_BLOCK_LIMIT"
+
+NEVER_REACHED_CHAIN_MARKERS = (BLOCK_LIMIT_MARKER,)
+
+
+# hivesbi.issue.TokenIssuer starts an error message with this prefix when the
+# error was raised before custom_json was called: in the Hive Engine token
+# lookup, the recipient account lookup, or the issuer construction. No operation
+# was signed, so none can reach the chain. The check is a prefix check, not a
+# substring check, because a node error can echo operation text such as a memo,
+# and only TokenIssuer writes this prefix at the start of a message.
+NEVER_BROADCAST_PREFIX = "HSBI_NEVER_BROADCAST: "
 
 
 def never_reached_chain(error_message):
@@ -107,6 +116,8 @@ def never_reached_chain(error_message):
     if not error_message:
         return False
     text = str(error_message)
+    if text.startswith(NEVER_BROADCAST_PREFIX):
+        return True
     return any(marker in text for marker in NEVER_REACHED_CHAIN_MARKERS)
 
 

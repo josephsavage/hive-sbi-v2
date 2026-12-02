@@ -6,6 +6,7 @@ from typing import Optional
 from nectar.account import Account
 from nectarengine.wallet import Wallet as EngineWallet
 
+from hivesbi.issuance_log import BLOCK_LIMIT_MARKER, NEVER_BROADCAST_PREFIX
 from hivesbi.settings import Config, get_config, make_hive
 from hivesbi.storage import KeysDB
 
@@ -33,22 +34,71 @@ DEFAULT_KEY_TYPE = "active"
 # that much later. 0.75 would still keep 4 ops/block. The extra margin is kept
 # because the ceiling is shared with processes this one cannot see, and losing a
 # broadcast to the block limit costs a stuck PENDING row and a skipped member.
+#
+# The interval is measured at the custom_json call itself, not at the start of
+# TokenIssuer.issue. nectarengine's Wallet.issue and Wallet.transfer first query
+# the Hive Engine API and the recipient's Hive account. Before 2026-12, the
+# throttle ran ahead of those lookups, so a slow lookup followed by fast lookups
+# put several broadcasts inside one block, although the average stayed at one
+# per second.
 BROADCAST_MIN_INTERVAL = 1.0
+
+# The 5-op limit counts this account's ops in the node's pending pool that no
+# block has included yet. A rejection therefore means 5 ops are still waiting,
+# and every broadcast fails the same way until a block includes them. One second
+# later is usually the same block. A missed block (6 s) also produces this
+# state at one op per second. So after a rejection the account waits two block
+# intervals before the next broadcast, and the members after it are paid this
+# cycle instead of failing one by one.
+BLOCK_LIMIT_HOLD_OFF = 6.0
 
 # Keyed by account name, measured from the START of the previous broadcast so
 # the network round trip counts toward the interval instead of being added on
 # top of it.
 _last_broadcast_started: dict[str, float] = {}
 
+# Keyed by account name: the monotonic time before which no broadcast starts,
+# set by hold_off_after_block_limit.
+_hold_off_until: dict[str, float] = {}
+
 
 def throttle_broadcast(account_name: str) -> None:
     """Block until `account_name` may safely broadcast another custom_json."""
     previous = _last_broadcast_started.get(account_name)
-    if previous is not None:
-        wait = BROADCAST_MIN_INTERVAL - (time.monotonic() - previous)
+    ready_times = [
+        t
+        for t in (
+            None if previous is None else previous + BROADCAST_MIN_INTERVAL,
+            _hold_off_until.get(account_name),
+        )
+        if t is not None
+    ]
+    if ready_times:
+        wait = max(ready_times) - time.monotonic()
         if wait > 0:
             time.sleep(wait)
     _last_broadcast_started[account_name] = time.monotonic()
+
+
+def hold_off_after_block_limit(account_name: str) -> None:
+    """Delay the next broadcast of `account_name` by BLOCK_LIMIT_HOLD_OFF."""
+    _hold_off_until[account_name] = time.monotonic() + BLOCK_LIMIT_HOLD_OFF
+
+
+class NotBroadcastError(RuntimeError):
+    """An issue or engine transfer failed before its custom_json was called.
+
+    The message starts with NEVER_BROADCAST_PREFIX, so record_broadcast_error
+    and the next-cycle sweep settle the write-ahead row as FAILURE. Without the
+    prefix, a Hive Engine API timeout during the token lookup held the row
+    PENDING, and the row blocked that member's dividends until an operator
+    cleared it.
+    """
+
+    def __init__(self, cause: BaseException) -> None:
+        super().__init__(
+            f"{NEVER_BROADCAST_PREFIX}{type(cause).__name__}: {cause}"
+        )
 
 
 class TokenIssuer:
@@ -82,10 +132,49 @@ class TokenIssuer:
         self.active_key = key_row["wif"].strip()
 
         self.hive = make_hive(self.cfg, keys=[self.active_key])
+        self._install_broadcast_gate()
         self.engine_wallet = EngineWallet(
             self.account_name, blockchain_instance=self.hive
         )
         self.hive_account = Account(self.account_name, blockchain_instance=self.hive)
+
+    def _install_broadcast_gate(self) -> None:
+        """Pace every custom_json this issuer's Hive instance broadcasts.
+
+        EngineWallet calls `blockchain_instance.custom_json` after its lookups,
+        so a gate on this instance runs at the real broadcast point of both
+        `issue` and an engine `transfer`. make_hive returns a new instance per
+        TokenIssuer, so the gate affects no other Hive client in the process.
+        """
+        raw_custom_json = self.hive.custom_json
+
+        def gated_custom_json(*args, **kwargs):
+            self._custom_json_called = True
+            throttle_broadcast(self.account_name)
+            try:
+                return raw_custom_json(*args, **kwargs)
+            except Exception as e:
+                if BLOCK_LIMIT_MARKER in str(e):
+                    hold_off_after_block_limit(self.account_name)
+                raise
+
+        self.hive.custom_json = gated_custom_json
+
+    def _engine_call(self, method, *args, **kwargs) -> dict:
+        """Run an EngineWallet method and mark errors raised before broadcast.
+
+        An error raised before the gate's custom_json call comes from a lookup,
+        so no operation was signed. NotBroadcastError states that in its
+        message. An error raised at or after the custom_json call passes
+        unchanged, because that broadcast can still be on chain.
+        """
+        self._custom_json_called = False
+        try:
+            return method(*args, **kwargs)
+        except Exception as e:
+            if self._custom_json_called:
+                raise
+            raise NotBroadcastError(e) from e
 
     def issue(self, recipient: str, amount: float) -> dict:
         """Issue tokens to the recipient, returning the transaction dict.
@@ -94,8 +183,9 @@ class TokenIssuer:
         """
         if amount <= 0:
             raise ValueError("Amount must be positive")
-        throttle_broadcast(self.account_name)
-        return self.engine_wallet.issue(recipient, amount, self.token_symbol)
+        return self._engine_call(
+            self.engine_wallet.issue, recipient, amount, self.token_symbol
+        )
 
     def transfer(
         self,
@@ -132,9 +222,10 @@ class TokenIssuer:
 
         if use_engine:
             # Base-chain HIVE/HBD transfers are not custom_json and carry no
-            # per-block limit, so only the engine path is throttled.
-            throttle_broadcast(self.account_name)
-            return self.engine_wallet.transfer(recipient, amount, symbol, memo=memo)
+            # per-block limit. The gate on custom_json paces only this path.
+            return self._engine_call(
+                self.engine_wallet.transfer, recipient, amount, symbol, memo=memo
+            )
 
         memo_text = memo or ""
         return self.hive_account.transfer(
@@ -164,7 +255,13 @@ def get_default_token_issuer() -> "TokenIssuer":
 def issue_default_tokens(recipient: str, amount: float) -> dict:
     """Issue default HSBIDAO tokens using the cached issuer."""
 
-    issuer = get_default_token_issuer()
+    # The Unit Conversion path builds the issuer here, inside its write-ahead
+    # try block. A construction error (key read, node connect, account fetch)
+    # happens before any broadcast, so it carries the never-broadcast prefix.
+    try:
+        issuer = get_default_token_issuer()
+    except Exception as e:
+        raise NotBroadcastError(e) from e
     return issuer.issue(recipient, amount)
 
 

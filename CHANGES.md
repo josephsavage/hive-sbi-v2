@@ -1,5 +1,46 @@
 # Changes from bb3ac15046e999e1ad076d84241186135e084757 to HEAD
 
+## Token issuance: pacing at the broadcast, and pre-broadcast errors fail
+
+Production still logged `HIVE_CUSTOM_OP_BLOCK_LIMIT` rejections on
+`hsbi_token_snapshot.py` at one issuance per second.
+
+### The throttle runs at the custom_json call
+
+`TokenIssuer` now installs a gate on its own `Hive` instance's `custom_json`.
+nectarengine's `Wallet.issue` and `Wallet.transfer` query the Hive Engine API and
+the recipient's Hive account before they call `custom_json`. Before this change,
+`throttle_broadcast` ran ahead of those lookups. A slow lookup followed by fast
+lookups therefore put several broadcasts in one block, although the average
+stayed at one per second. The gate measures the 1-second interval at the
+broadcast itself. `BROADCAST_MIN_INTERVAL` stays at 1.0.
+
+### A block-limit rejection holds the account off for 6 seconds
+
+The 5-op limit counts the account's ops in the node's pending pool that no block
+includes yet. After one rejection, each broadcast 1 second later fails the same
+way until a block includes those ops, and each failure skips a member for the
+cycle. A missed block (6 seconds) causes this state at one op per second. The gate
+now calls `hold_off_after_block_limit` on a rejection, and the next broadcast
+waits `BLOCK_LIMIT_HOLD_OFF` (6 seconds, two blocks). The rejected row still
+settles as FAILURE and re-issues next cycle.
+
+### An error before the broadcast settles the row as FAILURE
+
+An error from a lookup (for example a Hive Engine API timeout), or from building
+the default issuer on the Unit Conversion path, happens before any operation is
+signed. Before this change, its text carried no proof of non-inclusion, so the
+write-ahead row stayed PENDING and blocked that member's dividends until an
+operator cleared it. `TokenIssuer` now raises `NotBroadcastError` for such an
+error. Its message starts with `NEVER_BROADCAST_PREFIX`
+(`HSBI_NEVER_BROADCAST: `), and `never_reached_chain` accepts that prefix at the
+start of a message only. `record_broadcast_error` fails the row at once, and the
+next-cycle sweep fails any row that still carries the prefix.
+
+An error at or after the `custom_json` call passes unchanged. A timeout there can
+still be on chain, so its row stays PENDING and `ALERT: stuck PENDING issuance`
+reports it after 6 hours, as before.
+
 ## LasseCash companion vote (`hsbi_lassecash_vote.py`)
 
 LasseCash pays post rewards from a contract on Magi (formerly VSC). A Hive vote
