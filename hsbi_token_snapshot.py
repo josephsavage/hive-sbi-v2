@@ -4,6 +4,7 @@ from hivesbi.settings import get_runtime
 from hivesbi.storage import ConfigurationDB
 from hivesbi.utils import ensure_timezone_aware
 from hivesbi.issuance_log import (
+    UNIT_CONVERSION_RATIONALE,
     fail_pending_with_proven_non_inclusion,
     insert_pending_issuance,
     issue_trx_id,
@@ -35,6 +36,12 @@ MANAGEMENT_RATIONALE = "Management"
 PIK_RATIONALE = "pik"
 ABC_RATIONALE = "Pending Balance Conversion"
 STUCK_PENDING_AGE = timedelta(hours=6)
+# warn_stuck_pending appends this to a Unit Conversion alert. Nothing reissues a
+# Unit Conversion, so marking its row FAILURE leaves the member unpaid.
+UNIT_CONVERSION_ALERT_ACTION = (
+    " action=if no matching issuance exists, issue the units by hand and mark the"
+    " row SUCCESS with that trx_id; never mark a Unit Conversion row FAILURE"
+)
 
 
 def token_decimal(value):
@@ -93,6 +100,10 @@ def calculate_management_issue_amount(outstanding, management_issued):
 #   fail_pending_with_proven_non_inclusion applies that same test to rows already
 #       stuck. One read and a keyed update, no network.
 #
+# Neither one applies to Unit Conversion. Nothing re-issues it, so a FAILURE row
+# would leave the member unpaid with no alert. hivesbi.parse_hist_op records
+# every Unit Conversion error with record_pending_error, and the sweep skips it.
+#
 # What survives both is a row whose error does not prove its own fate - a
 # timeout, a transport failure, a process that died mid-flight. Nothing settles
 # those automatically: warn_stuck_pending announces them and an operator decides.
@@ -137,6 +148,12 @@ def warn_stuck_pending(conn):
     balance in one transaction. If they do not, mark it FAILURE and the next cycle
     reissues it. Do not guess: the row is blocking one member's dividends, which
     is recoverable, and both wrong answers mint or destroy tokens, which is not.
+
+    A Unit Conversion row is the exception. Nothing reissues it, so a FAILURE row
+    leaves the member unpaid and raises no further alert. If the recipient holds
+    no matching issuance, issue the row's units to the recipient by hand, then
+    mark the row SUCCESS with that transaction's trx_id. Never mark a Unit
+    Conversion row FAILURE. The alert line repeats this instruction.
     """
     rows = conn.exec_driver_sql(
         """
@@ -148,9 +165,13 @@ def warn_stuck_pending(conn):
         (utcnow() - STUCK_PENDING_AGE,),
     ).fetchall()
     for row in rows:
+        action = (
+            UNIT_CONVERSION_ALERT_ACTION if row[3] == UNIT_CONVERSION_RATIONALE else ""
+        )
         print(
             f"ALERT: stuck PENDING issuance id={row[0]} recipient={row[1]} "
-            f"units={row[2]} rationale={row[3]} issued_at={row[4]} error={row[5]}"
+            f"units={row[2]} rationale={row[3]} issued_at={row[4]} "
+            f"error={row[5]}{action}"
         )
     return len(rows)
 
