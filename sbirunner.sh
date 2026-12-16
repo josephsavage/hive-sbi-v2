@@ -13,4 +13,5 @@ python3 -u /root/steembasicincome/hsbi_upvote_post_comment.py
 python3 -u /root/steembasicincome/hsbi_lassecash_vote.py
 python3 -u /root/steembasicincome/hsbi_stream_post_comment.py
 python3 -u /root/steembasicincome/hsbi_manage_accrual.py
+python3 -u /root/steembasicincome/hsbi_lassecash_arb.py
 #python3 -u /root/steembasicincome/hsbi_reset_rshares.py

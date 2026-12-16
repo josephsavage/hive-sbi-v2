@@ -18,6 +18,8 @@ CLAUDE.md points here. This directory holds working knowledge that the code, CHA
 - [Issuance: pre-broadcast error classification](memory/pre-broadcast-error-classification.md): the 2026-12-02 ruling that only a transient lookup error fails an issuance row; a permanent one stays PENDING and alerts.
 - [L-cash: settled rows are terminal](memory/lassecash-settled-rows-are-terminal.md): the 2026-11-19 rulings that the job never retries a FAILED vote and never reclassifies an IGNORED post.
 - [L-cash: payout and claim lifecycle](memory/lassecash-claim-lifecycle.md): the contract's `payout`/`claim_curation` facts, and the 2026-10-27 ruling that a follow-up PR adds them without `settle_pending`.
+- [LASSECASH arbitrage: sizing rulings](memory/lassecash-arb-sizing-rulings.md): the 2026-12-16 rulings on the 1% average slippage cap, the 0.001 HBD floor, one trip per cycle and the 100 HBD reserve.
+- [LASSECASH arbitrage: outcome log](memory/lassecash-arb-outcome-log.md): the 2026-12-16 rulings that the log compares intent with outcome and flags front runs, and that a failed leg does not pause trading.
 
 ## Rules
 

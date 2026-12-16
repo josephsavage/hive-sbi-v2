@@ -1,7 +1,7 @@
 """Read-only client for the Magi (formerly VSC) layer-2 GraphQL API.
 
-The client reads contract state, resource credits (RC), transaction verdicts,
-contract call history and contract dry runs. It never signs or broadcasts
+The client reads contract state, resource credits (RC), HBD and token
+balances, transaction verdicts, contract call history and contract dry runs. It never signs or broadcasts
 anything: a contract call reaches Magi as a Hive custom_json, which the caller
 broadcasts through nectar.
 
@@ -110,21 +110,32 @@ class MagiClient:
             return answer["data"]
         raise MagiError("all Magi nodes failed: " + " | ".join(failures))
 
-    def get_state(self, contract_id, keys):
+    def get_state(self, contract_id, keys, encoding=None):
         """Return {key: value} for the keys that hold a value.
 
         Magi reads a missing key as null or as an empty string. Both mean
         absent here, so a caller tests membership and never sees "".
+
+        encoding="hex" returns each value as hex text. A contract that stores
+        raw big-endian bytes (vsc-eco's dex pool and magi_token) needs it:
+        without it the node replaces every byte that is not valid UTF-8, and
+        the number is lost.
         """
         found = {}
         keys = list(dict.fromkeys(keys))
+        if encoding is None:
+            argument = ""
+        elif encoding == "hex":
+            # Written into the query as Altera and lassecash.com send it: the
+            # schema type of the argument is not published.
+            argument = ', encoding: "hex"'
+        else:
+            raise ValueError(f"unsupported state encoding: {encoding}")
+        query = ("query($c: String!, $k: [String!]!) "
+                 f"{{ getStateByKeys(contractId: $c, keys: $k{argument}) }}")
         for start in range(0, len(keys), MAX_STATE_KEYS):
             batch = keys[start : start + MAX_STATE_KEYS]
-            data = self.query(
-                "query($c: String!, $k: [String!]!) "
-                "{ getStateByKeys(contractId: $c, keys: $k) }",
-                {"c": contract_id, "k": batch},
-            )
+            data = self.query(query, {"c": contract_id, "k": batch})
             for key, value in (data.get("getStateByKeys") or {}).items():
                 if value not in (None, ""):
                     found[key] = value
@@ -261,6 +272,173 @@ class MagiClient:
                         "author": fields[0],
                         "permlink": fields[1],
                         "weight": fields[2],
+                    })
+            if len(records) < page_size:
+                return calls
+        raise MagiError(f"findTransaction listing exceeded {max_pages} pages")
+
+    # --- reads for the cross-pool arbitrage job (hsbi_lassecash_arb.py) ------
+
+    def simulate_calls(self, caller, calls):
+        """Dry-run several contract calls as one transaction from `caller`.
+
+        `calls` are dicts with contract_id, action, payload, rc_limit and
+        intents, in the order the transaction would carry them. Each later call
+        sees the state the earlier ones left. Returns one
+        {"success", "err_msg", "gas_used", "ret"} per call the node reported.
+        Nothing is broadcast or reserved.
+        """
+        data = self.query(
+            "query($i: SimulateContractCallsInput!) { simulateContractCalls(input: $i) "
+            "{ success err_msg gas_used ret } }",
+            {
+                "i": {
+                    "tx_id": "sim",
+                    "required_auths": [qualify(caller)],
+                    "calls": [
+                        {
+                            "contract_id": c["contract_id"],
+                            "action": c["action"],
+                            "payload": c["payload"],
+                            "rc_limit": SIMULATION_RC_LIMIT,
+                            "intents": c.get("intents") or [],
+                        }
+                        for c in calls
+                    ],
+                }
+            },
+        )
+        rows = data.get("simulateContractCalls") or []
+        if not rows:
+            raise MagiError("simulateContractCalls returned no result")
+        return [
+            {
+                "success": bool(row.get("success")),
+                "err_msg": row.get("err_msg") or "",
+                "gas_used": int(row.get("gas_used") or 0),
+                "ret": row.get("ret"),
+            }
+            for row in rows
+        ]
+
+    def account_hbd(self, account):
+        """Return the account's liquid HBD on Magi in milli-HBD.
+
+        getAccountBalance keeps HBD in milli. An address without a ledger
+        record answers null, which is a balance of 0.
+        """
+        data = self.query(
+            "query($a: String!) { getAccountBalance(account: $a) { hbd } }",
+            {"a": qualify(account)},
+        )
+        record = data.get("getAccountBalance") or {}
+        return int(record.get("hbd") or 0)
+
+    def token_balance(self, token_id, account):
+        """Return the account's balance on a magi_token contract, in base units.
+
+        A magi_token stores balances as raw bytes under keys that are not
+        published, so the balance comes from a dry run of the token's own
+        balanceOf. A refused dry run raises MagiError: it is not a zero.
+        """
+        rows = self.simulate_calls(
+            account,
+            [{
+                "contract_id": token_id,
+                "action": "balanceOf",
+                "payload": json.dumps({"account": qualify(account)}),
+                "intents": [],
+            }],
+        )
+        row = rows[-1]
+        if not row["success"]:
+            raise MagiError(f"balanceOf refused: {row['err_msg']}")
+        try:
+            return int(json.loads(row["ret"] or "{}").get("balance") or 0)
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise MagiError(f"balanceOf answer unreadable: {row['ret']!r}") from exc
+
+    def transaction_status(self, trx_id):
+        """Return {"status", "height", "errors"} for a Hive transaction on Magi.
+
+        status is CONFIRMED, FAILED or None while Magi has no verdict. height is
+        the Hive block that carried the transaction (anchr_height), or None.
+        errors lists the refusal text of each failed call, read from the
+        output DAG; it is empty when the DAG cannot be read.
+        """
+        data = self.query(
+            "query($id: String!) { findTransaction(filterOptions: {byId: $id}) "
+            "{ status anchr_height output { id } } }",
+            {"id": trx_id},
+        )
+        records = data.get("findTransaction") or []
+        if not records:
+            return {"status": None, "height": None, "errors": []}
+        record = records[0]
+        height = record.get("anchr_height")
+        height = int(height) if height not in (None, "") else None
+        status = record.get("status")
+        if status not in ("CONFIRMED", "FAILED"):
+            return {"status": None, "height": height, "errors": []}
+        errors = []
+        if status == "FAILED":
+            for output in record.get("output") or []:
+                try:
+                    dag = self.query(
+                        "query($c: String!) { getDagByCID(cidString: $c) }",
+                        {"c": output["id"]},
+                    )
+                    for result in json.loads(dag["getDagByCID"]).get("results") or []:
+                        text = result.get("errMsg") or result.get("err")
+                        if text:
+                            errors.append(str(text))
+                except (MagiError, KeyError, TypeError, ValueError):
+                    continue
+        return {"status": status, "height": height, "errors": errors}
+
+    def contract_calls(self, contract_id, from_block, actions, page_size=100, max_pages=50):
+        """Return calls of `actions` to the contract since Hive block `from_block`.
+
+        Each item is {"trx_id", "height", "status", "account", "action",
+        "payload"}. account is the first required auth, as Magi records it
+        ("hive:<name>"). findTransaction lists newest first in pages, so a call
+        that arrives between two pages can repeat: the result is deduped by
+        (trx_id, op index). max_pages stops a runaway listing with a MagiError.
+        """
+        wanted = set(actions)
+        calls = []
+        seen = set()
+        for page in range(max_pages):
+            data = self.query(
+                "query($c: String!, $f: Uint64!, $o: Int!, $l: Int!) "
+                "{ findTransaction(filterOptions: "
+                "{byContract: $c, fromBlock: $f, offset: $o, limit: $l}) "
+                "{ id anchr_height status required_auths ops { type data } } }",
+                {"c": contract_id, "f": from_block, "o": page * page_size, "l": page_size},
+            )
+            records = data.get("findTransaction") or []
+            for record in records:
+                auths = record.get("required_auths") or []
+                height = record.get("anchr_height")
+                for index, op in enumerate(record.get("ops") or []):
+                    call = op.get("data") or {}
+                    if (
+                        op.get("type") != "call"
+                        or call.get("contract_id") != contract_id
+                        or call.get("action") not in wanted
+                    ):
+                        continue
+                    marker = (record.get("id"), index)
+                    if marker in seen:
+                        continue
+                    seen.add(marker)
+                    calls.append({
+                        "trx_id": record.get("id"),
+                        "height": int(height) if height not in (None, "") else None,
+                        "status": record.get("status"),
+                        "account": auths[0] if auths else None,
+                        "action": call.get("action"),
+                        "payload": call.get("payload"),
                     })
             if len(records) < page_size:
                 return calls

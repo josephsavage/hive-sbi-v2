@@ -118,6 +118,53 @@ CREATE TABLE `lassecash_votes` (
 -- --------------------------------------------------------
 
 --
+-- Table structure for table `lassecash_arb_log`
+-- (hsbi_lassecash_arb.py: one row per LASSECASH round trip between the core
+-- pool and the Altera pool. HBD amounts are milli-HBD, LASSECASH amounts are
+-- 1e8 base units. intended_* come from the dry run, actual_* from the
+-- account's balances when the trip settles.)
+--
+
+CREATE TABLE `lassecash_arb_log` (
+  `id` bigint(20) UNSIGNED NOT NULL AUTO_INCREMENT,
+  `status` enum('SHADOW','PENDING','BROADCAST','CONFIRMED','FAILED') NOT NULL,
+  `account` varchar(16) NOT NULL,
+  `direction` varchar(16) NOT NULL,
+  `quoted_block` bigint(20) DEFAULT NULL,
+  `trx_id` varchar(64) DEFAULT NULL,
+  `trx_block` bigint(20) DEFAULT NULL,
+  `reserves_before` text,
+  `balances_before` text,
+  `balances_after` text,
+  `calls_json` text,
+  `intended_hbd_in` bigint(20) NOT NULL,
+  `intended_lc_mid` bigint(20) NOT NULL,
+  `intended_sell_units` bigint(20) NOT NULL,
+  `intended_hbd_out` bigint(20) NOT NULL,
+  `intended_profit` bigint(20) NOT NULL,
+  `actual_hbd_in` bigint(20) DEFAULT NULL,
+  `actual_lc_mid` bigint(20) DEFAULT NULL,
+  `actual_hbd_out` bigint(20) DEFAULT NULL,
+  `actual_profit` bigint(20) DEFAULT NULL,
+  `deviation` bigint(20) DEFAULT NULL,
+  `failed_legs` enum('none','buy','sell','both') DEFAULT NULL,
+  `fail_reason` text,
+  `outcome_flag` varchar(24) DEFAULT NULL,
+  `other_swaps` text,
+  `error_message` text,
+  `broadcast_at` datetime DEFAULT NULL,
+  `settled_at` datetime DEFAULT NULL,
+  `created_at` datetime NOT NULL,
+  `updated_at` datetime NOT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_status` (`status`),
+  KEY `idx_created` (`created_at`),
+  KEY `idx_settled` (`settled_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+
+-- --------------------------------------------------------
+
+--
 -- Table structure for table `member`
 --
 

@@ -241,6 +241,51 @@ CREATE TABLE `lassecash_votes` (
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
+-- Table structure for table `lassecash_arb_log`
+--
+
+DROP TABLE IF EXISTS `lassecash_arb_log`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8mb4 */;
+CREATE TABLE `lassecash_arb_log` (
+  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  `status` enum('SHADOW','PENDING','BROADCAST','CONFIRMED','FAILED') NOT NULL,
+  `account` varchar(16) NOT NULL,
+  `direction` varchar(16) NOT NULL,
+  `quoted_block` bigint(20) DEFAULT NULL,
+  `trx_id` varchar(64) DEFAULT NULL,
+  `trx_block` bigint(20) DEFAULT NULL,
+  `reserves_before` text DEFAULT NULL,
+  `balances_before` text DEFAULT NULL,
+  `balances_after` text DEFAULT NULL,
+  `calls_json` text DEFAULT NULL,
+  `intended_hbd_in` bigint(20) NOT NULL,
+  `intended_lc_mid` bigint(20) NOT NULL,
+  `intended_sell_units` bigint(20) NOT NULL,
+  `intended_hbd_out` bigint(20) NOT NULL,
+  `intended_profit` bigint(20) NOT NULL,
+  `actual_hbd_in` bigint(20) DEFAULT NULL,
+  `actual_lc_mid` bigint(20) DEFAULT NULL,
+  `actual_hbd_out` bigint(20) DEFAULT NULL,
+  `actual_profit` bigint(20) DEFAULT NULL,
+  `deviation` bigint(20) DEFAULT NULL,
+  `failed_legs` enum('none','buy','sell','both') DEFAULT NULL,
+  `fail_reason` text DEFAULT NULL,
+  `outcome_flag` varchar(24) DEFAULT NULL,
+  `other_swaps` text DEFAULT NULL,
+  `error_message` text DEFAULT NULL,
+  `broadcast_at` datetime DEFAULT NULL,
+  `settled_at` datetime DEFAULT NULL,
+  `created_at` datetime NOT NULL,
+  `updated_at` datetime NOT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_status` (`status`),
+  KEY `idx_created` (`created_at`),
+  KEY `idx_settled` (`settled_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
 -- Table structure for table `member`
 --
 

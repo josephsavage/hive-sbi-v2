@@ -1,0 +1,479 @@
+"""Round-trip LASSECASH between the LasseCash core pool and the Altera pool.
+
+Runs last in sbirunner.sh. Each run:
+
+1. settle_trips  - settle earlier PENDING/BROADCAST trips. A BROADCAST trip is
+                   settled once Magi has a verdict (or CONFIRM_TIMEOUT passed):
+                   the account's HBD and LASSECASH balances show which legs
+                   landed, the swaps others made on either pool show whether
+                   someone traded ahead of us, and the row gets the actual
+                   amounts, failed_legs and an outcome flag. A PENDING trip
+                   (the broadcast raised an unclear error) is looked up in the
+                   account's Hive history once it has expired.
+   alert_stuck_trips - print an ALERT line for each PENDING trip older than
+                   STUCK_TRIP_AGE (6 hours).
+2. trade         - read both pools and the account, plan one round trip (see
+                   hivesbi/lassecash_arb.py for the sizing rules), dry-run it on
+                   Magi, and broadcast it as one Hive transaction (buy,
+                   allowance, sell) when the dry-run profit clears the floor.
+                   No trip goes out while an earlier one is unsettled, or after
+                   two front-run or sandwich flags in a row (one cycle's pause).
+                   The job never waits for the verdict: the next run settles.
+
+A failed phase prints its error and the next phase still runs.
+
+Config (config.json, block `lassecash_arb`): `enabled` turns the job on;
+`broadcast` lets it sign. With broadcast off the job records the trip it
+would make as a SHADOW row and signs nothing.
+
+LIVE: with broadcast on, this job signs custom_json with the account's ACTIVE
+key and moves the account's HBD and LASSECASH on Magi.
+"""
+
+import json
+import time
+from datetime import datetime, timedelta, timezone
+
+from hivesbi.issuance_log import issue_trx_id, never_reached_chain
+from hivesbi.lassecash import CUSTOM_JSON_ID, utcnow
+from hivesbi.lassecash_arb import (
+    ALTERA,
+    BROADCAST,
+    BROADCAST_SEARCH_MARGIN,
+    CONFIRM_TIMEOUT,
+    CONFIRMED,
+    CORE,
+    CORE_BUY_ACTION,
+    CORE_SELL_ACTION,
+    FAILED,
+    LEGS_BOTH,
+    LEGS_NONE,
+    PENDING,
+    ROUTER_ACTION,
+    SANDWICH_WINDOW_BLOCKS,
+    SHADOW,
+    STUCK_TRIP_AGE,
+    TX_EXPIRATION_S,
+    ArbSettings,
+    altera_pool_from_state,
+    build_call_json,
+    build_trip_calls,
+    classify_legs,
+    core_pool_from_state,
+    flag_outcome,
+    front_run_streak,
+    haircut,
+    insert_trip_row,
+    milli_to_hbd,
+    other_swaps,
+    parse_swap_ret,
+    plan_trip,
+    price_hbd_per_lc,
+    rc_needed,
+    recent_flags,
+    size_trip_rc,
+    trip_rows_with_status,
+    unsettled_trip_count,
+    units_to_lc,
+    update_trip_row,
+)
+from hivesbi.magi import MagiClient, MagiError
+
+LOG = "hsbi_lassecash_arb"
+
+# Hive produces a block every 3 seconds.
+BLOCK_INTERVAL_S = 3
+
+CORE_STATE_KEYS = ["amm_lc", "amm_hbd"]
+ALTERA_STATE_KEYS = ["r0", "r1", "fee", "a0n"]
+
+
+class HistoryNotCovered(Exception):
+    """The account history cannot prove yet that a trip's broadcast is absent."""
+
+
+def chain_time(value):
+    """Naive UTC datetime of a Hive time string or datetime, as the DATETIME columns hold it."""
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.rstrip("Z"))
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+def last_irreversible_time(hv):
+    """Block time of the node's last irreversible block, as naive UTC."""
+    props = hv.get_dynamic_global_properties()
+    behind = props["head_block_number"] - props["last_irreversible_block_num"]
+    return chain_time(props["time"]) - timedelta(seconds=BLOCK_INTERVAL_S * behind)
+
+
+def is_trip_op(op, account, first_call):
+    """True when a history op is the account's vsc.call carrying the trip's first call."""
+    if op.get("id") != CUSTOM_JSON_ID or account not in (op.get("required_auths") or []):
+        return False
+    body = op.get("json")
+    if isinstance(body, str):
+        try:
+            body = json.loads(body)
+        except ValueError:
+            return False
+    return (
+        isinstance(body, dict)
+        and body.get("contract_id") == first_call["contract_id"]
+        and body.get("action") == first_call["action"]
+        and body.get("payload") == first_call["payload"]
+    )
+
+
+def find_broadcast(hv, settings, row, account_history):
+    """Return the trx_id that carried a PENDING trip, or None when history proves it absent.
+
+    account_history(name) yields the account's custom_json ops, newest first.
+    None is returned only from a history that covers the transaction's whole
+    life, as in hsbi_lassecash_vote: the last irreversible block is past the
+    expiration, and the walk reached an op older than the search start.
+    Otherwise HistoryNotCovered is raised and the row stays PENDING.
+    """
+    attempted = row["broadcast_at"] or row["updated_at"]
+    since = attempted - BROADCAST_SEARCH_MARGIN
+    expired = attempted + timedelta(seconds=TX_EXPIRATION_S) + BROADCAST_SEARCH_MARGIN
+    irreversible = last_irreversible_time(hv)
+    if irreversible <= expired:
+        raise HistoryNotCovered(
+            f"last irreversible block {irreversible:%Y-%m-%d %H:%M:%S} is not past "
+            f"the expiration margin {expired:%Y-%m-%d %H:%M:%S}"
+        )
+    first_call = json.loads(row["calls_json"])[0]
+    for op in account_history(settings.account):
+        if chain_time(op["timestamp"]) < since:
+            return None
+        if is_trip_op(op, settings.account, first_call):
+            return op["trx_id"]
+    raise HistoryNotCovered(f"account history ends after {since:%Y-%m-%d %H:%M:%S}")
+
+
+def read_balances(magi, settings):
+    """The account's HBD (milli) and LASSECASH (1e8 units) on Magi."""
+    return {
+        "hbd": magi.account_hbd(settings.account),
+        "lc": magi.token_balance(settings.token_id, settings.account),
+    }
+
+
+def list_swaps(magi, settings, from_block):
+    """LASSECASH swap calls on both pools since from_block, as contract_calls items."""
+    calls = magi.contract_calls(settings.core_contract_id, from_block,
+                                (CORE_BUY_ACTION, CORE_SELL_ACTION))
+    calls += magi.contract_calls(settings.router_id, from_block, (ROUTER_ACTION,))
+    return calls
+
+
+def _intent(row):
+    return {
+        "hbd_in": row["intended_hbd_in"],
+        "lc_mid": row["intended_lc_mid"],
+        "sell_units": row["intended_sell_units"],
+        "hbd_out": row["intended_hbd_out"],
+        "profit": row["intended_profit"],
+    }
+
+
+def _settle_broadcast(row, magi, settings, now):
+    """The update that settles one BROADCAST trip, or None to wait for Magi's verdict.
+
+    The balances are read now, a run or more after the broadcast. Anything
+    else that moved the account's HBD or LASSECASH on Magi in between shows
+    up as a deviation (usually flagged unexplained).
+    """
+    verdict = {"status": None, "height": None, "errors": []}
+    if row["trx_id"]:
+        verdict = magi.transaction_status(row["trx_id"])
+    notes = []
+    if verdict["status"] is None:
+        if now - (row["broadcast_at"] or row["updated_at"]) < CONFIRM_TIMEOUT:
+            return None
+        notes.append("no Magi verdict after timeout; settled from balances")
+
+    after = read_balances(magi, settings)
+    intent = _intent(row)
+    legs, actual = classify_legs(intent, json.loads(row["balances_before"]), after)
+
+    trx_block = verdict["height"]
+    swaps = []
+    if row["quoted_block"] is not None:
+        try:
+            until = trx_block + SANDWICH_WINDOW_BLOCKS if trx_block is not None else None
+            swaps = other_swaps(list_swaps(magi, settings, row["quoted_block"]),
+                                settings, row["trx_id"], until)
+        except MagiError as exc:
+            notes.append(f"swap listing failed: {exc}")
+    flag, flag_note = flag_outcome(row["direction"], intent, actual, legs,
+                                   verdict["errors"], swaps, trx_block)
+    if flag_note:
+        notes.append(flag_note)
+    if verdict["errors"]:
+        notes.append("Magi: " + " | ".join(e.split("\n", 1)[0] for e in verdict["errors"]))
+
+    return dict(
+        status=CONFIRMED if legs == LEGS_NONE else FAILED,
+        trx_block=trx_block,
+        balances_after=json.dumps(after),
+        actual_hbd_in=actual["hbd_in"],
+        actual_lc_mid=actual["lc_mid"],
+        actual_hbd_out=actual["hbd_out"],
+        actual_profit=actual["profit"],
+        deviation=actual["profit"] - intent["profit"],
+        failed_legs=legs,
+        fail_reason="; ".join(notes)[:1000] or None,
+        outcome_flag=flag,
+        other_swaps=json.dumps(swaps),
+        settled_at=now,
+    )
+
+
+def _settle_pending(row, find, now):
+    """The update for one PENDING trip, or None to wait. find may raise HistoryNotCovered."""
+    attempted = row["broadcast_at"] or row["updated_at"]
+    if now - attempted < CONFIRM_TIMEOUT:
+        return None
+    trx_id = find(row)
+    if trx_id:
+        # Settled from Magi and balances on the next run.
+        return dict(status=BROADCAST, trx_id=trx_id)
+    return dict(status=FAILED, failed_legs=LEGS_BOTH,
+                fail_reason="broadcast expired without reaching the chain", settled_at=now)
+
+
+def settle_trips(db2, magi, settings, find, now=None):
+    """Settle PENDING and BROADCAST trips. An error on one row never stops the others."""
+    now = now or utcnow()
+    with db2.engine.begin() as conn:
+        rows = trip_rows_with_status(conn, (PENDING, BROADCAST))
+    for row in rows:
+        try:
+            if row["status"] == BROADCAST:
+                update = _settle_broadcast(row, magi, settings, now)
+            else:
+                update = _settle_pending(row, find, now)
+        except HistoryNotCovered as exc:
+            print(f"{LOG}: trip {row['id']} stays PENDING: {exc}")
+            continue
+        except Exception as exc:  # noqa: BLE001 - one row must not block the others
+            print(f"{LOG}: settling trip {row['id']} failed, row stays {row['status']}: {exc}")
+            continue
+        if update is None:
+            continue
+        with db2.engine.begin() as conn:
+            update_trip_row(conn, row["id"], now, **update)
+        detail = ""
+        if "outcome_flag" in update:
+            detail = (f" legs failed: {update['failed_legs']}, flag {update['outcome_flag']}, "
+                      f"profit {milli_to_hbd(update['actual_profit'])} HBD")
+        print(f"{LOG}: trip {row['id']} -> {update['status']}{detail}")
+
+
+def alert_stuck_trips(db2, now=None):
+    """Print an ALERT line for each PENDING trip older than STUCK_TRIP_AGE. Returns the count."""
+    now = now or utcnow()
+    with db2.engine.begin() as conn:
+        rows = trip_rows_with_status(conn, (PENDING,))
+    stuck = [r for r in rows if now - (r["broadcast_at"] or r["updated_at"]) >= STUCK_TRIP_AGE]
+    for row in stuck:
+        print(f"ALERT: stuck PENDING LASSECASH arbitrage trip id={row['id']} "
+              f"broadcast_at={row['broadcast_at']} error={row['error_message']}")
+    return len(stuck)
+
+
+def _refusal(rows):
+    for index, row in enumerate(rows):
+        if not row["success"]:
+            return f"call {index + 1} refused: {(row['err_msg'] or 'no reason').splitlines()[0]}"
+    return ""
+
+
+def trade(db2, magi, settings, head_block, broadcast_trip, now=None):
+    """Plan, dry-run and (with broadcast on) send one round trip. Returns the row status or None.
+
+    head_block() returns the Hive head block number. broadcast_trip(bodies)
+    signs the vsc.call bodies as one transaction and returns nectar's
+    transaction dict; it is only called with settings.broadcast on.
+    """
+    now = now or utcnow()
+    with db2.engine.begin() as conn:
+        unsettled = unsettled_trip_count(conn)
+        flags = recent_flags(conn)
+    if unsettled:
+        print(f"{LOG}: {unsettled} earlier trip(s) not settled yet; no trip this run")
+        return None
+    if front_run_streak(flags):
+        print(f"{LOG}: the last two trips were front-run; pausing one cycle")
+        return None
+
+    quoted_block = head_block()
+    core = core_pool_from_state(magi.get_state(settings.core_contract_id, CORE_STATE_KEYS))
+    altera = altera_pool_from_state(
+        magi.get_state(settings.altera_pool_id, ALTERA_STATE_KEYS, encoding="hex"))
+    hbd = magi.account_hbd(settings.account)
+    print(f"{LOG}: core {price_hbd_per_lc(core):.8f} HBD/LC, "
+          f"Altera {price_hbd_per_lc(altera):.8f} HBD/LC, account {milli_to_hbd(hbd)} HBD")
+
+    plan, reason = plan_trip(core, altera, hbd, settings)
+    if plan is None:
+        print(f"{LOG}: no trip: {reason}")
+        return None
+    h = plan.hbd_in
+
+    # Pass 1: the buy alone gives the exact LASSECASH out.
+    probe = build_trip_calls(settings, plan.direction, h, 1, 1, 1)[:1]
+    rows = magi.simulate_calls(settings.account, probe)
+    if _refusal(rows):
+        print(f"{LOG}: no trip: buy dry run {_refusal(rows)}")
+        return None
+    lc_out = parse_swap_ret(probe[0], rows[0]["ret"])
+    buy_min = haircut(lc_out)
+    if buy_min <= 0:
+        print(f"{LOG}: no trip: buy pays no LASSECASH")
+        return None
+
+    # Pass 2: the whole trip gives the exact HBD back.
+    calls = build_trip_calls(settings, plan.direction, h, buy_min, buy_min, 1)
+    rows = magi.simulate_calls(settings.account, calls)
+    if _refusal(rows):
+        print(f"{LOG}: no trip: trip dry run {_refusal(rows)}")
+        return None
+    hbd_out = parse_swap_ret(calls[2], rows[2]["ret"])
+    profit = hbd_out - h
+    if profit < settings.profit_floor_milli:
+        print(f"{LOG}: no trip: dry-run profit {milli_to_hbd(profit)} HBD under the "
+              f"{milli_to_hbd(settings.profit_floor_milli)} HBD floor")
+        return None
+
+    # The trip as sent: the sale must return at least the HBD in plus the floor.
+    sell_min = h + settings.profit_floor_milli
+    sized = build_trip_calls(settings, plan.direction, h, buy_min, buy_min, sell_min)
+    calls = build_trip_calls(settings, plan.direction, h, buy_min, buy_min, sell_min,
+                             rc_limits=size_trip_rc(rows, sized))
+    rows = magi.simulate_calls(settings.account, calls)
+    if _refusal(rows):
+        print(f"{LOG}: no trip: final dry run {_refusal(rows)}")
+        return None
+    available = magi.available_rc(settings.account)
+    need = rc_needed(calls)
+    if available is not None and available < need:
+        print(f"{LOG}: no trip: RC short (available {available}, need {need})")
+        return None
+
+    balances = {"hbd": hbd, "lc": magi.token_balance(settings.token_id, settings.account)}
+    reserves = {CORE: core.as_dict(), ALTERA: altera.as_dict()}
+    intent = {"hbd_in": h, "lc_mid": lc_out, "sell_units": buy_min,
+              "hbd_out": hbd_out, "profit": profit}
+    bodies = [build_call_json(c) for c in calls]
+    summary = (f"{plan.direction}: {milli_to_hbd(h)} HBD -> {units_to_lc(lc_out)} LC -> "
+               f"{milli_to_hbd(hbd_out)} HBD, profit {milli_to_hbd(profit)} HBD "
+               f"(size limit: {plan.limit})")
+
+    if not settings.broadcast:
+        with db2.engine.begin() as conn:
+            insert_trip_row(conn, SHADOW, settings, plan.direction, quoted_block, reserves,
+                            balances, bodies, intent, now,
+                            error_message="shadow run: broadcast disabled")
+        print(f"{LOG}: shadow run, would trade {summary}")
+        return SHADOW
+
+    # Write-ahead: the row is PENDING before the one step that cannot be
+    # rolled back. The time is read here because find_broadcast expects the
+    # transaction to expire within TX_EXPIRATION_S of broadcast_at.
+    attempted = utcnow()
+    with db2.engine.begin() as conn:
+        row_id = insert_trip_row(conn, PENDING, settings, plan.direction, quoted_block,
+                                 reserves, balances, bodies, intent, attempted,
+                                 broadcast_at=attempted)
+    try:
+        tx = broadcast_trip(bodies)
+    except Exception as exc:
+        error = str(exc)
+        with db2.engine.begin() as conn:
+            if never_reached_chain(error):
+                update_trip_row(conn, row_id, attempted, status=FAILED, failed_legs=LEGS_BOTH,
+                                fail_reason="broadcast rejected before reaching the chain",
+                                error_message=error[:1000], settled_at=attempted)
+            else:
+                # Any other error may hide a landed broadcast: the row stays
+                # PENDING until settle_trips finds it or proves it absent.
+                update_trip_row(conn, row_id, attempted, error_message=error[:1000])
+        print(f"{LOG}: broadcast failed: {error}")
+        return FAILED if never_reached_chain(error) else PENDING
+    trx_id = issue_trx_id(tx or {})
+    with db2.engine.begin() as conn:
+        update_trip_row(conn, row_id, attempted, status=BROADCAST,
+                        trx_id=None if trx_id == "N/A" else trx_id)
+    print(f"{LOG}: traded {summary}, trx {trx_id}")
+    return BROADCAST
+
+
+def run():
+    start = time.time()
+    # Imported here so the module's logic can be tested without nectar.
+    from hivesbi.settings import get_runtime, make_hive
+
+    rt = get_runtime()
+    cfg = rt["cfg"]
+    settings = ArbSettings.from_config(cfg)
+    if not settings.enabled:
+        print(f"{LOG}: disabled (config.json lassecash_arb.enabled)")
+        return
+
+    keys = []
+    if settings.broadcast:
+        key_row = rt["storages"]["keys"].get(settings.account, "active")
+        if key_row is None:
+            print(f"{LOG}: no active key stored for {settings.account}; not trading")
+            return
+        keys.append(key_row["wif"].replace("\n", "").replace("\r", ""))
+    hv = make_hive(cfg, keys=keys, num_retries=5, call_num_retries=3, timeout=15,
+                   nobroadcast=not settings.broadcast, expiration=TX_EXPIRATION_S)
+    magi = MagiClient(settings.magi_nodes)
+
+    def head_block():
+        return hv.get_dynamic_global_properties()["head_block_number"]
+
+    def broadcast_trip(bodies):
+        from nectarbase.operations import Custom_json
+
+        ops = [
+            Custom_json(**{
+                "json": body,
+                "required_auths": [settings.account],
+                "required_posting_auths": [],
+                "id": CUSTOM_JSON_ID,
+                "prefix": hv.prefix,
+                "appbase": True,
+            })
+            for body in bodies
+        ]
+        return hv.finalizeOp(ops, settings.account, "active")
+
+    def account_history(name):
+        from nectar.account import Account
+
+        return Account(name, blockchain_instance=hv).history_reverse(only_ops=["custom_json"])
+
+    def find(row):
+        return find_broadcast(hv, settings, row, account_history)
+
+    phases = (
+        ("settle", lambda: settle_trips(rt["db2"], magi, settings, find)),
+        ("alert", lambda: alert_stuck_trips(rt["db2"])),
+        ("trade", lambda: trade(rt["db2"], magi, settings, head_block, broadcast_trip)),
+    )
+    for name, phase in phases:
+        try:
+            phase()
+        except Exception as exc:  # noqa: BLE001 - a failed phase must not skip the next
+            print(f"{LOG}: {name} failed: {exc}")
+    print(f"{LOG}: run took {time.time() - start:.2f} s")
+
+
+if __name__ == "__main__":
+    run()

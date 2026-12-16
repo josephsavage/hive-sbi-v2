@@ -1,5 +1,55 @@
 # Changes from bb3ac15046e999e1ad076d84241186135e084757 to HEAD
 
+## LASSECASH cross-pool arbitrage (`hsbi_lassecash_arb.py`)
+
+LASSECASH/HBD trades in two pools on Magi: the LasseCash core contract's own
+pool (`vsc1Be4TTjUiHgzhHAfqFn6s3PDAExH2X59fXV`, keys `amm_lc`/`amm_hbd`, no
+fee) and the vsc-eco Altera pool (`vsc1BrBFAwZ3Mr8L4ijRqT9RPEPvhK9FWDaYSr`,
+swapped through the router `vsc1Brvi4YZHLkocYNAFd7Gf1JpsPjzNnv4i45`). Their
+prices drift apart. The new job runs last in `sbirunner.sh` and closes the gap a
+little each cycle.
+
+### What a run does
+
+1. Settles the previous trip: once Magi has a verdict (or 30 minutes passed),
+   the account's HBD and LASSECASH show which legs landed, the swaps others made
+   on either pool show whether someone traded first, and the row gets the
+   actual amounts, `failed_legs` and an `outcome_flag` (`matched`, `front_run`,
+   `sandwich`, `moved_in_favour`, `refused_min_out`, `unexplained`). A PENDING
+   trip is looked up in the account's Hive history after it expires, as the
+   companion vote does, and a stuck one prints `ALERT:` after 6 hours.
+2. Reads both pools and plans one round trip: buy LASSECASH where it is cheaper,
+   sell it where it is dearer. Each leg is capped at 1% average slippage, the
+   size is the smaller cap or the most profitable size if that is smaller, and
+   the account keeps at least 100 HBD on Magi.
+3. Dry-runs the buy, then the whole trip, then the trip as it will be sent. The
+   trip goes out only when the exact dry-run profit is at least 0.001 HBD. The
+   sale's minimum out is the HBD in plus that floor, so a trip that lands always
+   clears the floor or fails.
+4. Broadcasts buy, allowance and sale as one Hive transaction signed with the
+   `sbi-tokens` active key, write-ahead PENDING first. It never waits for the
+   verdict, and it makes no trip while an earlier one is unsettled or after two
+   front-run flags in a row.
+
+### Switches and schema
+
+`config.json` block `lassecash_arb`: `enabled` and `broadcast`, both off in
+`config.example.json`. With broadcast off, a run records the trip it would make
+as a SHADOW row. The new table `lassecash_arb_log` is in `sql/sbi.sql`, the
+docker init schema, and `sql/20261216_lassecash_arb.sql` for production.
+
+`hivesbi/magi.py` gains the reads the job needs: `get_state(..., encoding="hex")`
+for the Altera pool's raw reserves, `simulate_calls` (several calls in one dry
+run), `account_hbd`, `token_balance`, `transaction_status` and `contract_calls`.
+
+### Not yet known
+
+- No live Magi numbers could be read while this was built, so the Altera fee is
+  estimated from the node's fee module (at its highest stabiliser) and only the
+  dry run is trusted.
+- Whether Magi applies the three calls of one transaction all-or-nothing is not
+  verified. `failed_legs` will show it.
+
 ## Token issuance: pacing at the broadcast, and pre-broadcast errors fail
 
 Production still logged `HIVE_CUSTOM_OP_BLOCK_LIMIT` rejections on

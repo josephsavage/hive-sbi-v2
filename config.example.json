@@ -61,5 +61,16 @@
       "https://api.vsc.eco/api/v1/graphql"
     ],
     "threshold_viral": 100000000000
+  },
+  "lassecash_arb": {
+    "enabled": false,
+    "broadcast": false,
+    "account": "sbi-tokens",
+    "core_contract_id": "vsc1Be4TTjUiHgzhHAfqFn6s3PDAExH2X59fXV",
+    "altera_pool_id": "vsc1BrBFAwZ3Mr8L4ijRqT9RPEPvhK9FWDaYSr",
+    "router_id": "vsc1Brvi4YZHLkocYNAFd7Gf1JpsPjzNnv4i45",
+    "token_id": "vsc1BUDsVccMPGycTmpc98WsQYSKyTBsZqFq4h",
+    "profit_floor_hbd": "0.001",
+    "reserve_hbd": "100"
   }
 }
