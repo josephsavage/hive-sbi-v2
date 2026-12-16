@@ -213,6 +213,10 @@ indexes both. Read the index before you work in an area it names. Record a new
 project fact there, not in a private memory directory, so every contributor and
 agent reads the same facts.
 
+Every `.md` file an agent creates opens with YAML front matter naming
+`generated_by` (the model id), `effort` (the reasoning effort setting, or
+`unknown`) and `date`. A memory file adds these to its existing fields.
+
 ## Reference
 
 `CHANGES.md` is a running log of recent behavioral changes (token issuance, mana

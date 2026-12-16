@@ -1,3 +1,9 @@
+---
+generated_by: claude-opus-5-5
+effort: unknown
+date: 2026-12-16
+---
+
 # Money safety
 
 CLAUDE.md points here. Read this before you write or change code that signs or
