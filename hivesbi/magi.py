@@ -443,3 +443,62 @@ class MagiClient:
             if len(records) < page_size:
                 return calls
         raise MagiError(f"findTransaction listing exceeded {max_pages} pages")
+
+    # --- safety-check reads (hivesbi/magi_safety.py) -----------------------------
+    # Query shapes from go-vsc-node modules/gql/schema.graphql at commit 8fdaff4
+    # (2026-12-12). They were not checked against a live node when written.
+
+    def query_node(self, url, query, variables=None):
+        """Run one query on one named node, with no failover.
+
+        The safety check compares what two nodes say, so each read must come
+        from the node it names.
+        """
+        return MagiClient([url], self.timeout, self._post).query(query, variables)
+
+    def node_info(self, url):
+        """Return one node's localNodeInfo: release, consensus line and proposals."""
+        data = self.query_node(
+            url,
+            "{ localNodeInfo { version_id running_version git_commit last_processed_block "
+            "epoch consensus_version_display processing_suspended active_consensus_line "
+            "active_consensus_executor consensus_activation_mode consensus_activation_epoch "
+            "consensus_activation_version consensus_version_proposals "
+            "{ target activation_epoch forced proposer txid } } }",
+        )
+        info = data.get("localNodeInfo")
+        if not isinstance(info, dict):
+            raise MagiError(f"{url}: no localNodeInfo")
+        return info
+
+    def find_contract(self, contract_id):
+        """Return the version of a contract active at the chain head, or None.
+
+        findContract leaves out queued (timelocked) updates; pending_contract_updates
+        lists those.
+        """
+        data = self.query(
+            "query($f: FindContractFilter) { findContract(filterOptions: $f) "
+            "{ id code owner creator proposer activation_height } }",
+            {"f": {"byId": contract_id}},
+        )
+        rows = data.get("findContract") or []
+        return rows[0] if rows else None
+
+    def pending_contract_updates(self, contract_id):
+        """Return the queued updates of a contract that are still inside the timelock."""
+        data = self.query(
+            "query($f: FindContractFilter) { findPendingContractUpdates(filterOptions: $f) "
+            "{ id code owner proposer activation_height activation_ts } }",
+            {"f": {"byId": contract_id}},
+        )
+        return list(data.get("findPendingContractUpdates") or [])
+
+    def account_balances(self, account):
+        """Return the account's liquid HBD and HIVE on Magi, both in milli."""
+        data = self.query(
+            "query($a: String!) { getAccountBalance(account: $a) { hbd hive } }",
+            {"a": qualify(account)},
+        )
+        record = data.get("getAccountBalance") or {}
+        return {"hbd": int(record.get("hbd") or 0), "hive": int(record.get("hive") or 0)}

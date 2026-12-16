@@ -139,7 +139,13 @@ Production runs these in order each cycle (see `sbirunner.sh`):
     (intent against outcome, failed legs, front-run flags), then make at most one
     round trip from `sbi-tokens` (1% average slippage per leg, 0.001 HBD floor,
     never below 100 HBD on Magi). Off unless `config.json` `lassecash_arb.enabled`;
-    signs only with `lassecash_arb.broadcast`. Table: `sql/20261216_lassecash_arb.sql`
+    signs only with `lassecash_arb.broadcast`, which also needs `magi_safety.enabled`.
+    Table: `sql/20261216_lassecash_arb.sql`. Each run starts with the Magi safety
+    check (`hivesbi/magi_safety.py`, block `magi_safety`, risk check in
+    `magi_risk_assessment`, key from `ANTHROPIC_API_KEY`): it pauses, stops, or
+    pulls liquidity and leaves Magi when watched contracts, the node release or
+    consensus change; exits sign only with `magi_safety.act`. Tables:
+    `sql/20261216_magi_safety.sql`. Operator: `--accept-baseline`, `--clear-stop`.
 
 `hsbi_update_curation_rshares.py` and `hsbi_reset_rshares.py` exist but are
 **disabled** in the runner. The blacklist job runs separately on a daily systemd

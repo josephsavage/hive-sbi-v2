@@ -20,6 +20,7 @@ CLAUDE.md points here. This directory holds working knowledge that the code, CHA
 - [L-cash: payout and claim lifecycle](memory/lassecash-claim-lifecycle.md): the contract's `payout`/`claim_curation` facts, and the 2026-10-27 ruling that a follow-up PR adds them without `settle_pending`.
 - [LASSECASH arbitrage: sizing rulings](memory/lassecash-arb-sizing-rulings.md): the 2026-12-16 rulings on the 1% average slippage cap, the 0.001 HBD floor, one trip per cycle and the 100 HBD reserve.
 - [LASSECASH arbitrage: outcome log](memory/lassecash-arb-outcome-log.md): the 2026-12-16 rulings that the log compares intent with outcome and flags front runs, and that a failed leg does not pause trading.
+- [Magi safety check: rulings](memory/magi-safety-rulings.md): the 2026-12-16 rulings on checking Magi every cycle, the risk check that may only add safety, free pool pulls on any risk sign, and the 100 HBD bar for leaving Magi with a bridge fee.
 
 ## Rules
 

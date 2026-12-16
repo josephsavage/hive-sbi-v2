@@ -123,12 +123,20 @@ class QuoteTests(unittest.TestCase):
         self.assertEqual(arb.buy_out(empty, 1000), 0)
 
     def test_altera_fee_estimate(self):
-        # A tiny trade pays the protocol fee at the 2x stabiliser plus 1 bp of slip.
-        self.assertEqual(arb.altera_fee_bps(1, 2_000_000, 8), 17)
-        # About 1% impact adds ceil(100 / 16) = 7 bps.
-        self.assertEqual(arb.altera_fee_bps(20_000, 1_980_000, 8), 16 + 7)
-        # A huge trade is capped at 1%.
-        self.assertEqual(arb.altera_fee_bps(10**9, 1, 8), arb.ALTERA_FEE_CAP_BPS)
+        # A tiny trade pays the protocol tier at the 2x stabiliser.
+        self.assertEqual(arb.altera_fee_bps(1, 2_000_000, 8), 16)
+        # 1% impact (100 bps) is above the 16 bps tier, so the impact is the fee.
+        self.assertEqual(arb.altera_fee_bps(20_000, 1_980_000, 8), 100)
+        # Impact just under the tier still pays the tier.
+        self.assertEqual(arb.altera_fee_bps(1_500, 998_500, 8), 16)
+        # The impact rounds up: 0.75 bps of a 1 bp step counts as a whole bp.
+        self.assertEqual(arb.altera_fee_bps(20_001, 1_979_999, 8), 101)
+
+    def test_altera_fee_has_no_cap(self):
+        # The old 1% clamp is off since block 112,096,000.
+        self.assertEqual(arb.altera_fee_bps(1_000_000, 1_000_000, 8), 5_000)
+        self.assertGreater(arb.altera_fee_bps(10**9, 1, 8), 100)
+        self.assertFalse(hasattr(arb, "ALTERA_FEE_CAP_BPS"))
 
     def test_altera_quotes_take_the_fee_off_the_input(self):
         _, altera = pools()
@@ -891,8 +899,11 @@ class FindBroadcastTests(unittest.TestCase):
 
 
 class RunTests(unittest.TestCase):
-    def run_job(self, block=None, key_row=None):
-        rt = {"cfg": {} if block is None else {"lassecash_arb": block}, "db2": Mock(),
+    def run_job(self, block=None, key_row=None, safety=None):
+        cfg = {} if block is None else {"lassecash_arb": block}
+        if safety is not None:
+            cfg["magi_safety"] = safety
+        rt = {"cfg": cfg, "db2": Mock(),
               "storages": {"keys": Mock(get=Mock(return_value=key_row))}}
         hv = Mock(prefix="STM")
         fake_settings = types.ModuleType("hivesbi.settings")
@@ -910,6 +921,13 @@ class RunTests(unittest.TestCase):
             stack.enter_context(patch.object(job, "MagiClient"))
             for name in ("settle_trips", "alert_stuck_trips", "trade"):
                 mocks[name] = stack.enter_context(patch.object(job, name))
+            from hivesbi import magi_safety
+
+            decision = magi_safety.Decision()
+            for name, value in (("guarded_check", decision), ("settle_exits", None),
+                                ("run_exits", None)):
+                mocks[name] = stack.enter_context(
+                    patch.object(magi_safety, name, return_value=value))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             job.run()
         return rt, hv, mocks
@@ -928,8 +946,17 @@ class RunTests(unittest.TestCase):
         for name in ("settle_trips", "alert_stuck_trips", "trade"):
             mocks[name].assert_called_once()
 
+    def test_broadcast_without_the_safety_check_is_refused(self):
+        rt, _, mocks = self.run_job({"enabled": True, "broadcast": True}, key_row={"wif": "w"})
+        rt["storages"]["keys"].get.assert_not_called()
+        self.assertTrue(mocks["make_hive"].call_args.kwargs["nobroadcast"])
+        self.assertFalse(mocks["trade"].call_args.args[2].broadcast)
+        mocks["guarded_check"].assert_not_called()
+
     def test_broadcast_signs_one_transaction_with_the_active_key(self):
-        rt, hv, mocks = self.run_job({"enabled": True, "broadcast": True}, key_row={"wif": "w\r\n"})
+        rt, hv, mocks = self.run_job({"enabled": True, "broadcast": True}, key_row={"wif": "w\r\n"},
+                                     safety={"enabled": True})
+        mocks["guarded_check"].assert_called_once()
         rt["storages"]["keys"].get.assert_called_once_with(ACCOUNT, "active")
         self.assertEqual(mocks["make_hive"].call_args.kwargs["keys"], ["w"])
         broadcast_trip = mocks["trade"].call_args.args[4]
@@ -943,7 +970,8 @@ class RunTests(unittest.TestCase):
                                      "prefix": "STM", "appbase": True})
 
     def test_missing_active_key_stops_before_connecting(self):
-        _, _, mocks = self.run_job({"enabled": True, "broadcast": True}, key_row=None)
+        _, _, mocks = self.run_job({"enabled": True, "broadcast": True}, key_row=None,
+                                   safety={"enabled": True})
         mocks["make_hive"].assert_not_called()
 
     def test_failed_phase_does_not_skip_the_next(self):

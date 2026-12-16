@@ -20,10 +20,13 @@ api/src/native-pool.ts, api/src/aioha-signer.ts) on 2026-12-16:
 - The Altera pool is vsc-eco's dex contract, owner lassecashdapps. It stores
   r0 (HBD, milli) and r1 (LASSECASH, 1e8) as raw big-endian bytes, read with
   encoding "hex"; a0n names asset0. Swaps go only through the router's
-  `execute`. The node's fee module sets the fee: 8 bps x a 1x to 2x
-  stabiliser, plus a slip fee of about the price impact / 16, capped at 1%.
-  The fee is not in the contract, so a dry run gives the exact output; the
-  estimate here assumes the 2x stabiliser, which errs toward a smaller trade.
+  `execute`. The node's fee module sets the fee. Since Hive block
+  112,096,000 (PendulumSlipParityHeight in go-vsc-node's MainnetConfig) it
+  is the larger of the protocol tier (8 bps x a 1x to 2x stabiliser) and the
+  swap's price impact, in / (reserve + in), with no cap (the earlier 1% clamp
+  is off). The fee is not in the contract, so a dry run gives the exact
+  output; the estimate here assumes the 2x stabiliser and rounds the impact
+  up, which errs toward a smaller trade.
 
 Sizing rules (Joseph, 2026-12-16):
 
@@ -75,11 +78,10 @@ BPS = 10_000
 DEFAULT_PROFIT_FLOOR_MILLI = 1        # 0.001 HBD
 DEFAULT_RESERVE_MILLI = 100_000       # 100 HBD
 
-# Altera fee model (estimate only; the dry run decides).
+# Altera fee model (estimate only; the dry run decides). Since block
+# 112,096,000 the fee is max(protocol tier, price impact), uncapped.
 ALTERA_DEFAULT_FEE_BPS = 8
 ALTERA_STABILISER_MAX = 2
-ALTERA_SLIP_DIVISOR = 16
-ALTERA_FEE_CAP_BPS = 100
 
 # The buy leg's minimum out is the dry run's output less this, and the sell
 # leg sells exactly that minimum. The difference stays as LASSECASH dust.
@@ -261,15 +263,16 @@ def price_hbd_per_lc(pool):
 
 # --- quotes -------------------------------------------------------------------
 def altera_fee_bps(amount_in, reserve_in, base_bps, stabiliser=ALTERA_STABILISER_MAX):
-    """Estimated Altera fee in bps: protocol x stabiliser + impact / 16, capped at 1%.
+    """Estimated Altera fee in bps: the larger of protocol x stabiliser and the price impact.
 
-    Rounded up, so the estimate never pays more than the pool would.
+    This is the node's slip-parity rule (THORChain's liquidity fee floored at
+    the protocol tier), with no cap. The impact in / (reserve + in) is rounded
+    up, so the estimate never pays more than the pool would.
     """
     protocol = base_bps * stabiliser
-    # impact = in / (reserve + in); slip bps = impact * BPS / 16, rounded up.
-    denominator = (reserve_in + amount_in) * ALTERA_SLIP_DIVISOR
-    slip = -(-amount_in * BPS // denominator) if denominator else 0
-    return min(ALTERA_FEE_CAP_BPS, protocol + slip)
+    denominator = reserve_in + amount_in
+    impact = -(-amount_in * BPS // denominator) if denominator > 0 else BPS
+    return min(BPS, max(protocol, impact))
 
 
 def buy_out(pool, hbd_milli):

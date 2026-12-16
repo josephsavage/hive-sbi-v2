@@ -45,10 +45,87 @@ run), `account_hbd`, `token_balance`, `transaction_status` and `contract_calls`.
 ### Not yet known
 
 - No live Magi numbers could be read while this was built, so the Altera fee is
-  estimated from the node's fee module (at its highest stabiliser) and only the
-  dry run is trusted.
+  estimated from the node's fee module and only the dry run is trusted. Since
+  block 112,096,000 the fee is the larger of the protocol tier (8 bps times a
+  1x to 2x stabiliser) and the trade's price impact, with no cap; the estimate
+  takes the 2x stabiliser and rounds the impact up (`altera_fee_bps`). The
+  earlier estimate capped the fee at 1%, which the node no longer does.
 - Whether Magi applies the three calls of one transaction all-or-nothing is not
   verified. `failed_legs` will show it.
+
+## Magi safety check (`hivesbi/magi_safety.py`)
+
+The arbitrage keeps HBD, LASSECASH and Altera pool liquidity on Magi, where a
+merged rule change can take effect about an hour later. Every run of
+`hsbi_lassecash_arb.py` now starts with a safety check that decides the cycle's
+level: none (trade), pause, stop (held until an operator clears it), or an exit.
+
+### What it watches
+
+- The code, owner and queued (timelocked) updates of the LasseCash core and
+  token contracts (a change stops trading), each held pool (a change pulls that
+  pool's liquidity) and the dex router (a change pulls every pool).
+- The node release and the consensus line, executor and proposals that at least
+  two Magi nodes report. A consensus change, a proposal, or suspended
+  processing is a full exit; nodes that disagree stop trading; too few answers
+  pause.
+- The BTC/ETH/USDC withdrawal addresses in config (a change stops trading and
+  the address is never used until accepted), and optionally the node
+  deployment's image tags.
+
+The first run records everything as the accepted baseline and pauses.
+
+### Releases and the Claude risk check
+
+A new node release is read file by file from GitHub's compare API. Tests and
+docs are logged only. Hard rules read `MainnetConfig()` and `params.go`: a
+bridge, vault, signer or consensus setting is a full exit; a fee, activation
+height, RC or transaction limit stops trading; a held pool or the router named
+on a changed line pulls liquidity. Files on the risk lists go to Claude
+(`claude-opus-5-5`, effort high, structured output, server-side refusal
+fallback on). The verdict can only add safety: only a high-confidence
+"increased" on a bridge, vault or consensus file allows leaving Magi; an
+unclear or failed check pulls pool liquidity on execution files and stops
+trading elsewhere; "unchanged" still pauses one cycle. Reviews are kept in
+`magi_risk_review`; a failed one is retried after 10 minutes.
+
+### Exits
+
+Pool liquidity comes out first (`remove_liquidity` for the account's whole LP,
+dry-run first, skipped for a cycle if the pool's price moved more than 5% since
+the last cycle, because the call takes no minimum out). On a full exit, once
+the pools are empty, HBD (keeping 1 HBD for RC) and HIVE go back to Hive with
+`vsc.withdraw`. BTC, ETH and USDC leave only when worth over 100 HBD (from
+their HBD pools) and under a 5% fee, and only after a full-exit finding that
+allows a paid exit; their bridge-out call was not verified, so that step only
+prints an ALERT. LASSECASH stays on Magi.
+
+### Switches, schema and operation
+
+- `magi_safety.enabled` runs the check; `magi_safety.act` lets exits sign;
+  `magi_risk_assessment.enabled` turns on the Claude check. All off in
+  `config.example.json`. `lassecash_arb.broadcast` is now refused unless
+  `magi_safety.enabled` is on.
+- The Anthropic key comes from `ANTHROPIC_API_KEY` in the runner's environment
+  (`EnvironmentFile=-/etc/hive-sbi/anthropic.env` in
+  `systemd/sbirunner.service`), never `config.json`. `anthropic` is added to
+  `setup.py` and `requirements-dev.txt` and imported only when the check runs.
+- New tables `magi_watch`, `magi_risk_review`, `magi_positions` and
+  `magi_exit_log` (`sql/20261216_magi_safety.sql`, `sql/sbi.sql`, the docker
+  init schema).
+- `python3 hsbi_lassecash_arb.py --accept-baseline` accepts every value last
+  seen; `--clear-stop` lifts a held stop or exit.
+- `hivesbi/magi.py` gains `node_info`, `find_contract`,
+  `pending_contract_updates` and `account_balances`.
+
+### Not yet known
+
+- The node GraphQL fields and the `remove_liquidity` and `vsc.withdraw`
+  payloads come from go-vsc-node 8fdaff4 and dex-contracts source; no live node
+  could be queried while this was built.
+- If the runner stops completely, nothing alerts: the check only runs inside it.
+- A Claude API outage during a release on a risk file stops trading until an
+  operator clears it.
 
 ## Token issuance: pacing at the broadcast, and pre-broadcast errors fail
 

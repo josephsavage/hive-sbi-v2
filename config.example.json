@@ -72,5 +72,35 @@
     "token_id": "vsc1BUDsVccMPGycTmpc98WsQYSKyTBsZqFq4h",
     "profit_floor_hbd": "0.001",
     "reserve_hbd": "100"
+  },
+  "magi_safety": {
+    "enabled": false,
+    "act": false,
+    "pools": ["vsc1BrBFAwZ3Mr8L4ijRqT9RPEPvhK9FWDaYSr"],
+    "min_nodes": 2,
+    "node_repo": "vsc-eco/go-vsc-node",
+    "deployment_compose_url": "",
+    "max_bridge_fee_pct": 5,
+    "min_fee_exit_value_hbd": "100",
+    "keep_on_magi_hbd": "1",
+    "price_move_guard_pct": 5,
+    "price_pools": {
+      "btc": "vsc1BVb95YKRHAEy24XgRSaW4L6d9vB88AdwjM",
+      "eth": "vsc1BfKKwFx6uHWMyiaXyjcT8cvMRRfXTvXd6z",
+      "usdc": "vsc1Bo8BqNty9d4s1BuadHSJ1Lc3G4fAyzwHpr"
+    },
+    "bridged_assets": {
+      "btc": {"token_id": "", "address": "", "fee_estimate_hbd": ""},
+      "eth": {"token_id": "", "address": "", "fee_estimate_hbd": ""},
+      "usdc": {"token_id": "", "address": "", "fee_estimate_hbd": ""}
+    }
+  },
+  "magi_risk_assessment": {
+    "enabled": false,
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "auto_withdraw_min_confidence": "high",
+    "max_diff_chars": 400000,
+    "retry_minutes": 10
   }
 }

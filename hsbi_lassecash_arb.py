@@ -20,16 +20,33 @@ Runs last in sbirunner.sh. Each run:
                    two front-run or sandwich flags in a row (one cycle's pause).
                    The job never waits for the verdict: the next run settles.
 
-A failed phase prints its error and the next phase still runs.
+0. safety      - before anything else, the Magi safety check
+                   (hivesbi/magi_safety.py) reads the watched contracts, the
+                   node release and consensus, and the withdrawal addresses,
+                   and decides the cycle's level: none, pause, stop, or an
+                   exit. Trading runs only at none. At an exit level the exits
+                   phase pulls pool liquidity (and on a full exit sends HBD and
+                   HIVE home) before the trade phase is skipped.
+
+A failed phase prints its error and the next phase still runs. A failed
+safety check never lets the trade phase run.
+
+Operator commands (run by hand, then exit):
+  --accept-baseline  make every value last seen the accepted baseline
+  --clear-stop       lift a held stop or exit; the next cycle checks again
 
 Config (config.json, block `lassecash_arb`): `enabled` turns the job on;
 `broadcast` lets it sign. With broadcast off the job records the trip it
-would make as a SHADOW row and signs nothing.
+would make as a SHADOW row and signs nothing. Broadcast is refused unless
+`magi_safety.enabled` is on too. The safety check has its own blocks,
+`magi_safety` (with `act`, which lets exits sign) and `magi_risk_assessment`.
 
 LIVE: with broadcast on, this job signs custom_json with the account's ACTIVE
 key and moves the account's HBD and LASSECASH on Magi.
 """
 
+import argparse
+import dataclasses
 import json
 import time
 from datetime import datetime, timedelta, timezone
@@ -412,33 +429,66 @@ def trade(db2, magi, settings, head_block, broadcast_trip, now=None):
     return BROADCAST
 
 
-def run():
+def operator_command(db2, args, now=None):
+    """--accept-baseline and --clear-stop. Returns True when one ran."""
+    from hivesbi import magi_safety
+
+    now = now or utcnow()
+    if not (args.accept_baseline or args.clear_stop):
+        return False
+    with db2.engine.begin() as conn:
+        if args.accept_baseline:
+            count = magi_safety.accept_all(conn, now)
+            print(f"{LOG}: accepted {count} watched value(s) as the new baseline")
+        if args.clear_stop:
+            held = magi_safety.load_hold(conn)
+            magi_safety.clear_hold(conn)
+            print(f"{LOG}: cleared the held stop: {json.dumps(held) if held else 'none was held'}")
+    return True
+
+
+def run(argv=None):
     start = time.time()
+    parser = argparse.ArgumentParser(description="LASSECASH arbitrage and Magi safety check")
+    parser.add_argument("--accept-baseline", action="store_true",
+                        help="accept every watched value last seen as the new baseline")
+    parser.add_argument("--clear-stop", action="store_true",
+                        help="lift a held stop or exit")
+    args = parser.parse_args([] if argv is None else argv)
     # Imported here so the module's logic can be tested without nectar.
+    from hivesbi import magi_safety
     from hivesbi.settings import get_runtime, make_hive
 
     rt = get_runtime()
     cfg = rt["cfg"]
-    settings = ArbSettings.from_config(cfg)
-    if not settings.enabled:
-        print(f"{LOG}: disabled (config.json lassecash_arb.enabled)")
+    if operator_command(rt["db2"], args):
         return
+    settings = ArbSettings.from_config(cfg)
+    safety = magi_safety.SafetySettings.from_config(cfg)
+    risk = magi_safety.RiskSettings.from_config(cfg)
+    if not settings.enabled and not safety.enabled:
+        print(f"{LOG}: disabled (config.json lassecash_arb.enabled, magi_safety.enabled)")
+        return
+    if settings.broadcast and not safety.enabled:
+        print(f"{LOG}: broadcast refused: magi_safety.enabled is off; trips stay SHADOW")
+        settings = dataclasses.replace(settings, broadcast=False)
 
     keys = []
-    if settings.broadcast:
+    if settings.broadcast or safety.act:
         key_row = rt["storages"]["keys"].get(settings.account, "active")
         if key_row is None:
-            print(f"{LOG}: no active key stored for {settings.account}; not trading")
+            print(f"{LOG}: no active key stored for {settings.account}; not running")
             return
         keys.append(key_row["wif"].replace("\n", "").replace("\r", ""))
     hv = make_hive(cfg, keys=keys, num_retries=5, call_num_retries=3, timeout=15,
-                   nobroadcast=not settings.broadcast, expiration=TX_EXPIRATION_S)
+                   nobroadcast=not (settings.broadcast or safety.act),
+                   expiration=TX_EXPIRATION_S)
     magi = MagiClient(settings.magi_nodes)
 
     def head_block():
         return hv.get_dynamic_global_properties()["head_block_number"]
 
-    def broadcast_trip(bodies):
+    def broadcast_ops(op_id, bodies):
         from nectarbase.operations import Custom_json
 
         ops = [
@@ -446,13 +496,21 @@ def run():
                 "json": body,
                 "required_auths": [settings.account],
                 "required_posting_auths": [],
-                "id": CUSTOM_JSON_ID,
+                "id": op_id,
                 "prefix": hv.prefix,
                 "appbase": True,
             })
             for body in bodies
         ]
         return hv.finalizeOp(ops, settings.account, "active")
+
+    def broadcast_trip(bodies):
+        return broadcast_ops(CUSTOM_JSON_ID, bodies)
+
+    def broadcast_exit(op_id, body):
+        if op_id not in (CUSTOM_JSON_ID, magi_safety.WITHDRAW_JSON_ID):
+            raise ValueError(f"exit op id {op_id!r} is not allowed")
+        return broadcast_ops(op_id, [body])
 
     def account_history(name):
         from nectar.account import Account
@@ -462,11 +520,35 @@ def run():
     def find(row):
         return find_broadcast(hv, settings, row, account_history)
 
-    phases = (
-        ("settle", lambda: settle_trips(rt["db2"], magi, settings, find)),
-        ("alert", lambda: alert_stuck_trips(rt["db2"])),
-        ("trade", lambda: trade(rt["db2"], magi, settings, head_block, broadcast_trip)),
-    )
+    db2 = rt["db2"]
+    decision = None
+    if safety.enabled:
+        risk_check = magi_safety.claude_risk_check(risk) if risk.enabled else None
+        decision = magi_safety.guarded_check(db2, magi, safety, risk, utcnow(),
+                                             risk_check=risk_check)
+        print(f"{LOG}: safety level {decision.name}"
+              + "".join(f"\n{LOG}:   {r}" for r in decision.reasons[-10:]))
+
+    def exits():
+        magi_safety.settle_exits(db2, magi, utcnow())
+        if decision.level >= magi_safety.EXIT_POOL:
+            magi_safety.run_exits(db2, magi, safety, decision, broadcast_exit, utcnow())
+
+    def trade_phase():
+        if not settings.enabled:
+            return None
+        if decision is not None and not decision.trading_allowed:
+            print(f"{LOG}: no trade: safety level {decision.name}")
+            return None
+        return trade(db2, magi, settings, head_block, broadcast_trip)
+
+    phases = [
+        ("settle", lambda: settle_trips(db2, magi, settings, find)),
+        ("alert", lambda: alert_stuck_trips(db2)),
+    ]
+    if safety.enabled:
+        phases.append(("exits", exits))
+    phases.append(("trade", trade_phase))
     for name, phase in phases:
         try:
             phase()
@@ -476,4 +558,6 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    import sys
+
+    run(sys.argv[1:])
