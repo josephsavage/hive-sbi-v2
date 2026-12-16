@@ -172,6 +172,10 @@ proven otherwise. Token issuance goes through `hivesbi/issue.py` (`TokenIssuer`,
 `HSBIDAO` symbol, `hivesbi` issuer account) and is logged to `token_issuance_log`
 for on-chain/off-chain reconciliation.
 
+Before you write or change code that signs or broadcasts, moves funds or
+shares, or runs in `sbirunner.sh`, read
+[docs/agent/money-safety.md](docs/agent/money-safety.md).
+
 ## History & memo parsing
 
 `hivesbi/parse_hist_op.py` (`ParseAccountHist`) walks an account's operation
