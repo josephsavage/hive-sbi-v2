@@ -158,7 +158,9 @@ Scripts that **vote, transfer, claim rewards, issue tokens, or sign any
 blockchain operation are live** (`hsbi_upvote_post_comment.py`, `hsbi_transfer.py`,
 `hsbi_claim_rewards.py`, `hsbi_token_snapshot.py`, `hsbi_lassecash_vote.py` when
 `lassecash.broadcast` is on, `hsbi_lassecash_arb.py` when `lassecash_arb.broadcast`
-is on (it signs with the `sbi-tokens` ACTIVE key and spends HBD), anything using
+is on (it signs with the `sbi-tokens` ACTIVE key and spends HBD) or when
+`magi_safety.act` is on (it withdraws pool liquidity and sends HBD and HIVE from
+Magi back to Hive with the same key), anything using
 `make_hive` with keys, and
 `hivesbi/issue.py`). **Never put production Hive keys in a local
 `config.json`**, and assume an unfamiliar `hsbi_*` script can broadcast unless
