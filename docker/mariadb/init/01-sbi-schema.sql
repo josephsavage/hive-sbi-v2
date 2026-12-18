@@ -241,6 +241,144 @@ CREATE TABLE `lassecash_votes` (
 /*!40101 SET character_set_client = @saved_cs_client */;
 
 --
+-- Table structure for table `lassecash_arb_log`
+--
+
+DROP TABLE IF EXISTS `lassecash_arb_log`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8mb4 */;
+CREATE TABLE `lassecash_arb_log` (
+  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  `status` enum('SHADOW','PENDING','BROADCAST','CONFIRMED','FAILED','PAUSED') NOT NULL,
+  `account` varchar(16) NOT NULL,
+  `direction` varchar(16) NOT NULL,
+  `quoted_block` bigint(20) DEFAULT NULL,
+  `trx_id` varchar(64) DEFAULT NULL,
+  `trx_block` bigint(20) DEFAULT NULL,
+  `reserves_before` text DEFAULT NULL,
+  `balances_before` text DEFAULT NULL,
+  `balances_after` text DEFAULT NULL,
+  `calls_json` text DEFAULT NULL,
+  `intended_hbd_in` bigint(20) NOT NULL,
+  `intended_lc_mid` bigint(20) NOT NULL,
+  `intended_sell_units` bigint(20) NOT NULL,
+  `intended_hbd_out` bigint(20) NOT NULL,
+  `intended_profit` bigint(20) NOT NULL,
+  `actual_hbd_in` bigint(20) DEFAULT NULL,
+  `actual_lc_mid` bigint(20) DEFAULT NULL,
+  `actual_hbd_out` bigint(20) DEFAULT NULL,
+  `actual_profit` bigint(20) DEFAULT NULL,
+  `deviation` bigint(20) DEFAULT NULL,
+  `failed_legs` enum('none','buy','sell','both') DEFAULT NULL,
+  `fail_reason` text DEFAULT NULL,
+  `outcome_flag` varchar(24) DEFAULT NULL,
+  `other_swaps` text DEFAULT NULL,
+  `error_message` text DEFAULT NULL,
+  `broadcast_at` datetime DEFAULT NULL,
+  `settled_at` datetime DEFAULT NULL,
+  `created_at` datetime NOT NULL,
+  `updated_at` datetime NOT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_status` (`status`),
+  KEY `idx_created` (`created_at`),
+  KEY `idx_settled` (`settled_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `magi_watch`
+--
+
+DROP TABLE IF EXISTS `magi_watch`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8mb4 */;
+CREATE TABLE `magi_watch` (
+  `item` varchar(128) NOT NULL,
+  `accepted_value` mediumtext DEFAULT NULL,
+  `seen_value` mediumtext DEFAULT NULL,
+  `accepted_at` datetime DEFAULT NULL,
+  `seen_at` datetime DEFAULT NULL,
+  `changed_at` datetime DEFAULT NULL,
+  PRIMARY KEY (`item`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `magi_risk_review`
+--
+
+DROP TABLE IF EXISTS `magi_risk_review`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8mb4 */;
+CREATE TABLE `magi_risk_review` (
+  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  `from_commit` varchar(64) NOT NULL,
+  `to_commit` varchar(64) NOT NULL,
+  `status` enum('OK','FAILED') NOT NULL,
+  `category` varchar(16) NOT NULL,
+  `verdict_json` text DEFAULT NULL,
+  `findings_json` mediumtext DEFAULT NULL,
+  `files_json` mediumtext DEFAULT NULL,
+  `error_message` text DEFAULT NULL,
+  `attempts` int(11) NOT NULL DEFAULT 1,
+  `created_at` datetime NOT NULL,
+  `updated_at` datetime NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uniq_release` (`from_commit`,`to_commit`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `magi_positions`
+--
+
+DROP TABLE IF EXISTS `magi_positions`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8mb4 */;
+CREATE TABLE `magi_positions` (
+  `pool_id` varchar(64) NOT NULL,
+  `account` varchar(16) NOT NULL,
+  `asset0` varchar(32) DEFAULT NULL,
+  `asset1` varchar(32) DEFAULT NULL,
+  `reserve0` varchar(80) NOT NULL,
+  `reserve1` varchar(80) NOT NULL,
+  `total_lp` varchar(80) NOT NULL,
+  `lp` varchar(80) NOT NULL,
+  `seen_at` datetime NOT NULL,
+  PRIMARY KEY (`pool_id`,`account`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `magi_exit_log`
+--
+
+DROP TABLE IF EXISTS `magi_exit_log`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8mb4 */;
+CREATE TABLE `magi_exit_log` (
+  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  `status` enum('SHADOW','SKIPPED','PENDING','BROADCAST','CONFIRMED','FAILED') NOT NULL,
+  `level` varchar(16) NOT NULL,
+  `step` varchar(24) NOT NULL,
+  `target` varchar(64) NOT NULL,
+  `amount` varchar(80) NOT NULL,
+  `value_milli` bigint(20) DEFAULT NULL,
+  `reason` text DEFAULT NULL,
+  `op_id` varchar(24) DEFAULT NULL,
+  `body_json` text DEFAULT NULL,
+  `trx_id` varchar(64) DEFAULT NULL,
+  `error_message` text DEFAULT NULL,
+  `created_at` datetime NOT NULL,
+  `updated_at` datetime NOT NULL,
+  PRIMARY KEY (`id`),
+  KEY `idx_status` (`status`),
+  KEY `idx_step_target` (`step`,`target`),
+  KEY `idx_created` (`created_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
 -- Table structure for table `member`
 --
 

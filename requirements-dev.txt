@@ -1,5 +1,6 @@
 -c constraints-prod.txt
 
+anthropic
 dataset
 hive-nectar
 mysqlclient
