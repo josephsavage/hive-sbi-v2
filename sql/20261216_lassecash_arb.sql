@@ -9,7 +9,7 @@ USE `sbi`;
 
 CREATE TABLE IF NOT EXISTS `lassecash_arb_log` (
   `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
-  `status` enum('SHADOW','PENDING','BROADCAST','CONFIRMED','FAILED') NOT NULL,
+  `status` enum('SHADOW','PENDING','BROADCAST','CONFIRMED','FAILED','PAUSED') NOT NULL,
   `account` varchar(16) NOT NULL,
   `direction` varchar(16) NOT NULL,
   `quoted_block` bigint(20) DEFAULT NULL,
@@ -43,3 +43,9 @@ CREATE TABLE IF NOT EXISTS `lassecash_arb_log` (
   KEY `idx_created` (`created_at`),
   KEY `idx_settled` (`settled_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
+
+-- PAUSED (added 2026-12-18): a run that made no trip after two front-run or
+-- sandwich flags in a row. The row ends the streak, so the pause lasts one
+-- run. This statement updates a table that an earlier run of this file made.
+ALTER TABLE `lassecash_arb_log`
+  MODIFY `status` enum('SHADOW','PENDING','BROADCAST','CONFIRMED','FAILED','PAUSED') NOT NULL;

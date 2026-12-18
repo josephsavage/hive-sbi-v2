@@ -249,7 +249,7 @@ DROP TABLE IF EXISTS `lassecash_arb_log`;
 /*!40101 SET character_set_client = utf8mb4 */;
 CREATE TABLE `lassecash_arb_log` (
   `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
-  `status` enum('SHADOW','PENDING','BROADCAST','CONFIRMED','FAILED') NOT NULL,
+  `status` enum('SHADOW','PENDING','BROADCAST','CONFIRMED','FAILED','PAUSED') NOT NULL,
   `account` varchar(16) NOT NULL,
   `direction` varchar(16) NOT NULL,
   `quoted_block` bigint(20) DEFAULT NULL,

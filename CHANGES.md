@@ -28,8 +28,20 @@ little each cycle.
    clears the floor or fails.
 4. Broadcasts buy, allowance and sale as one Hive transaction signed with the
    `sbi-tokens` active key, write-ahead PENDING first. It never waits for the
-   verdict, and it makes no trip while an earlier one is unsettled or after two
-   front-run flags in a row.
+   verdict, and it makes no trip while an earlier one is unsettled.
+5. After two `front_run` or `sandwich` flags in a row, a run makes no trip and
+   writes a `PAUSED` row instead. That row ends the streak, so the pause lasts
+   one run. `PAUSED` is a new value of `lassecash_arb_log.status`;
+   `sql/20261216_lassecash_arb.sql` adds it to a table that already exists.
+
+When Magi reports a trip `FAILED`, the row is `FAILED` with `failed_legs =
+'both'`, even when the account's balances rose. A rise in that case comes from
+another source, such as a curation claim or an exit's pool proceeds, and the
+row notes it.
+
+The job runs only from `sbirunner.sh`, one instance at a time (ruling of
+2026-12-18). Its write-aheads take no lock, so a second instance run by hand
+could send two trips on one quote.
 
 ### Switches and schema
 
@@ -86,16 +98,42 @@ on a changed line pulls liquidity. Files on the risk lists go to Claude
 fallback on). The verdict can only add safety: only a high-confidence
 "increased" on a bridge, vault or consensus file allows leaving Magi; an
 unclear or failed check pulls pool liquidity on execution files and stops
-trading elsewhere; "unchanged" still pauses one cycle. Reviews are kept in
+trading elsewhere. An "unchanged" or "decreased" verdict, at any confidence,
+stops trading on a release that touches a risk-list file, until an operator
+clears it; on any other file it pauses one cycle. Reviews are kept in
 `magi_risk_review`; a failed one is retried after 10 minutes.
+
+### When trading resumes (ruling of 2026-12-18)
+
+- A contract upgrade (a watched contract's code, or its queued update,
+  changes) stops trading or pulls liquidity as before, and the hold now ends by
+  itself 24 hours after the upgrade lands. Magi holds a queued update for a
+  48-hour cooldown, so a queued update means 72 hours without trading. A later
+  upgrade only moves the end later. The upgrade becomes the accepted baseline
+  at once. The job prints the resume time each run.
+- The operator can resume early (`--clear-stop`) or disable trading until
+  `--clear-stop` (`--disable-trading`, which also works when nothing is held).
+- Every other hold stays until an operator clears it: a consensus change and
+  its withdrawal, an owner change, a risk-list release, nodes that disagree,
+  and a failed check. A hold that mixes a contract upgrade with any of these
+  stays too.
 
 ### Exits
 
 Pool liquidity comes out first (`remove_liquidity` for the account's whole LP,
 dry-run first, skipped for a cycle if the pool's price moved more than 5% since
-the last cycle, because the call takes no minimum out). On a full exit, once
-the pools are empty, HBD (keeping 1 HBD for RC) and HIVE go back to Hive with
-`vsc.withdraw`. BTC, ETH and USDC leave only when worth over 100 HBD (from
+the last cycle, because the call takes no minimum out). On a full exit, once no
+pool removal goes out in the cycle, HBD (keeping 1 HBD for RC) and HIVE go back
+to Hive with `vsc.withdraw`. A removal that its dry run refuses, or that the
+price guard skips, does not hold the withdrawals back.
+
+Exit rows settle like trips. A BROADCAST row settles from Magi's verdict. With
+no verdict 30 minutes after the send, and once the transaction has expired, it
+becomes `FAILED` (`no Magi verdict`), and the next cycle plans the step again
+from fresh positions and balances. A PENDING row, or a BROADCAST row with no
+`trx_id`, is looked up in the account's Hive history. A row still unsettled
+after 6 hours prints `ALERT: stuck ... Magi exit`. A SHADOW row from a run with
+`act` off no longer holds back the live step once `act` is on. BTC, ETH and USDC leave only when worth over 100 HBD (from
 their HBD pools) and under a 5% fee, and only after a full-exit finding that
 allows a paid exit; their bridge-out call was not verified, so that step only
 prints an ALERT. LASSECASH stays on Magi.
@@ -109,12 +147,14 @@ prints an ALERT. LASSECASH stays on Magi.
 - The Anthropic key comes from `ANTHROPIC_API_KEY` in the runner's environment
   (`EnvironmentFile=-/etc/hive-sbi/anthropic.env` in
   `systemd/sbirunner.service`), never `config.json`. `anthropic` is added to
-  `setup.py` and `requirements-dev.txt` and imported only when the check runs.
+  `setup.py` and `requirements-dev.txt`, pinned at 2.22.0 in
+  `constraints-prod.txt`, and imported only when the check runs.
 - New tables `magi_watch`, `magi_risk_review`, `magi_positions` and
   `magi_exit_log` (`sql/20261216_magi_safety.sql`, `sql/sbi.sql`, the docker
   init schema).
 - `python3 hsbi_lassecash_arb.py --accept-baseline` accepts every value last
-  seen; `--clear-stop` lifts a held stop or exit.
+  seen; `--clear-stop` lifts a held stop or exit; `--disable-trading` holds a
+  stop that only `--clear-stop` lifts.
 - `hivesbi/magi.py` gains `node_info`, `find_contract`,
   `pending_contract_updates` and `account_balances`.
 

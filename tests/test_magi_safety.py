@@ -9,7 +9,12 @@ replaced by an in-memory store.
 The rule these tests guard above all: the safety level only rises. No risk
 verdict, failed check or later cycle can lower a level, lift a held stop or
 start trading again; only the operator commands do (--accept-baseline,
---clear-stop).
+--clear-stop). The one exception (ruling of 2026-12-18): a hold made only of
+contract upgrades ends by itself 24 hours after the upgrade lands.
+
+DBTests use the local docker MariaDB (`sbi` via config.json
+databaseConnector2) inside one transaction that is rolled back, and skip when
+the database or magi_exit_log is missing.
 
 Node payload shapes follow go-vsc-node 8fdaff4 and dex-contracts main as read
 on 2026-12-16; they were not checked against a live node.
@@ -165,17 +170,31 @@ class Store:
         self.next_id += 1
         self.exits[self.next_id] = dict(id=self.next_id, status=step.status, step=step.kind,
                                         target=step.target, amount=step.amount,
-                                        reason=step.reason, op_id=step.op_id, trx_id=None,
-                                        created_at=now, updated_at=now)
+                                        reason=step.reason, op_id=step.op_id,
+                                        body_json=json.dumps(step.body) if step.body else None,
+                                        trx_id=None, created_at=now, updated_at=now)
         return self.next_id
 
     def update_exit_row(self, conn, row_id, now, **fields):
         self.exits[row_id].update(fields, updated_at=now)
 
     def recent_exit_targets(self, conn, now):
-        return {(r["step"], r["target"]) for r in self.exits.values()
-                if r["status"] in (ms.PENDING, ms.BROADCAST)
-                or (r["status"] == ms.SHADOW and now - r["created_at"] < ms.SHADOW_REPEAT_AFTER)}
+        in_flight, logged = set(), set()
+        for r in self.exits.values():
+            key = (r["step"], r["target"])
+            if r["status"] in (ms.PENDING, ms.BROADCAST):
+                in_flight.add(key)
+            elif now - r["created_at"] < ms.SHADOW_REPEAT_AFTER and (
+                    r["status"] == ms.SHADOW
+                    or (r["status"] == ms.SKIPPED and r["step"] == ms.STEP_WITHDRAW)):
+                logged.add(key)
+        return in_flight, logged
+
+    def expire_hold(self, conn, now):
+        if not ms.hold_expired(self.load_hold(conn), now):
+            return False
+        del self.watch[ms.HOLD_ITEM]
+        return True
 
     def exit_rows_with_status(self, conn, statuses):
         return [dict(r) for r in self.exits.values() if r["status"] in statuses]
@@ -185,7 +204,7 @@ class Store:
         names = ("load_watch", "save_seen", "accept_item", "load_hold", "save_hold",
                  "load_positions", "save_position", "load_review", "save_review",
                  "insert_exit_row", "update_exit_row", "recent_exit_targets",
-                 "exit_rows_with_status")
+                 "exit_rows_with_status", "expire_hold")
         with contextlib.ExitStack() as stack:
             for name in names:
                 stack.enter_context(patch.object(ms, name, getattr(self, name)))
@@ -217,6 +236,29 @@ class LevelTests(unittest.TestCase):
         self.assertFalse(d.paid_exit)
         d = ms.most_serious([ms.Finding(ms.FULL_EXIT, "a", "", paid_exit=True)])
         self.assertTrue(d.paid_exit)
+
+    def test_a_hold_saved_without_the_manual_key_is_manual(self):
+        held = {"level": ms.STOP, "pools": [], "paid_exit": False, "reasons": ["x"]}
+        self.assertTrue(ms.most_serious([], held).manual)
+        self.assertFalse(ms.hold_expired({**held, "resume_at": "2000-01-01T00:00:00"}, NOW))
+
+    def test_a_stop_without_a_resume_time_makes_the_hold_manual(self):
+        upgrade = ms.Finding(ms.STOP, "upgrade", "", resume_at="2026-12-19T22:00:00")
+        d = ms.most_serious([upgrade])
+        self.assertEqual((d.manual, d.resume_at, d.auto_resume), (False, upgrade.resume_at, True))
+        d = ms.most_serious([upgrade, ms.Finding(ms.STOP, "owner", "")])
+        self.assertTrue(d.manual)
+        self.assertFalse(d.auto_resume)
+        # A pause is no hold: it neither makes the hold manual nor sets a time.
+        d = ms.most_serious([ms.Finding(ms.PAUSE, "p", "")])
+        self.assertEqual((d.manual, d.resume_at), (False, ""))
+
+    def test_a_later_upgrade_only_moves_the_resume_time_later(self):
+        held = ms.most_serious([ms.Finding(ms.STOP, "u", "", resume_at="2026-12-20T00:00:00")]).as_hold()
+        earlier = ms.Finding(ms.STOP, "u2", "", resume_at="2026-12-19T00:00:00")
+        later = ms.Finding(ms.STOP, "u3", "", resume_at="2026-12-21T00:00:00")
+        self.assertEqual(ms.most_serious([earlier], held).resume_at, "2026-12-20T00:00:00")
+        self.assertEqual(ms.most_serious([later], held).resume_at, "2026-12-21T00:00:00")
 
     def test_only_adds_refuses_a_lower_level(self):
         self.assertEqual(ms.only_adds(ms.STOP, ms.EXIT_POOL), ms.EXIT_POOL)
@@ -266,11 +308,23 @@ class VerdictTests(unittest.TestCase):
             self.assertEqual(ms.level_for_verdict(ms.STOP_FILES, verdict)[0], ms.STOP)
             self.assertEqual(ms.level_for_verdict(ms.PAUSE_FILES, verdict)[0], ms.STOP)
 
-    def test_unchanged_is_a_pause_and_fee_changes_stop(self):
-        ok = {"verdict": "unchanged", "confidence": "high", "fees_changed": False}
-        self.assertEqual(ms.level_for_verdict(ms.FULL_EXIT_FILES, ok), (ms.PAUSE, False))
-        self.assertEqual(ms.level_for_verdict(ms.PAUSE_FILES, {**ok, "fees_changed": True})[0],
-                         ms.STOP)
+    def test_no_verdict_resumes_trading_on_a_risk_list_file(self):
+        # Ruling of 2026-12-18: unchanged or decreased, at any confidence, still stops.
+        for category in ms.RISK_LIST_CATEGORIES:
+            for verdict in self.verdicts():
+                level, _ = ms.level_for_verdict(category, verdict)
+                self.assertGreaterEqual(level, ms.STOP, (category, verdict))
+
+    def test_unchanged_stops_on_a_risk_list_file_and_pauses_elsewhere(self):
+        for kind, conf in itertools.product(("unchanged", "decreased"), ("low", "medium", "high")):
+            ok = {"verdict": kind, "confidence": conf, "fees_changed": False}
+            for category in ms.RISK_LIST_CATEGORIES:
+                self.assertEqual(ms.level_for_verdict(category, ok), (ms.STOP, False))
+            self.assertEqual(ms.level_for_verdict(ms.PAUSE_FILES, ok), (ms.PAUSE, False))
+
+    def test_fee_changes_stop(self):
+        ok = {"verdict": "unchanged", "confidence": "high", "fees_changed": True}
+        self.assertEqual(ms.level_for_verdict(ms.PAUSE_FILES, ok)[0], ms.STOP)
 
     def test_tests_and_docs_change_nothing(self):
         self.assertEqual(ms.level_for_verdict(ms.LOG_ONLY_FILES, None), (ms.NONE, False))
@@ -496,6 +550,11 @@ class ReviewTests(unittest.TestCase):
         d, record, _ = self.review([gofile("modules/p2p/x.go")])
         self.assertEqual((d.level, record["status"]), (ms.PAUSE, "OK"))
 
+    def test_unchanged_verdict_on_a_risk_list_file_stops_until_an_operator(self):
+        for path in ("modules/wasm/x.go", "modules/rc-system/x.go", "modules/gateway/x.go"):
+            d, record, _ = self.review([gofile(path)])
+            self.assertEqual((d.level, d.manual, record["status"]), (ms.STOP, True, "OK"), path)
+
     def test_high_increase_on_a_full_exit_file_leaves_magi(self):
         bad = {**GOOD, "verdict": "increased", "confidence": "high", "funds_path": "gateway"}
         d, _, _ = self.review([gofile("modules/gateway/w.go")], verdict=bad)
@@ -579,7 +638,85 @@ class CheckTests(unittest.TestCase):
         d = self.run_check()
         self.assertEqual((d.level, d.pools), (ms.EXIT_POOL, {POOL}))
         self.magi.contracts[POOL]["code"] = f"code-{POOL}"
-        self.assertEqual(self.run_check().level, ms.EXIT_POOL)  # held until an operator clears it
+        self.assertEqual(self.run_check().level, ms.EXIT_POOL)  # held until the resume time
+
+    def test_queued_contract_upgrade_resumes_trading_after_72_hours(self):
+        self.baseline()
+        self.magi.pending[CORE] = [{"code": "v2", "activation_height": 5}]
+        d = self.run_check()
+        self.assertEqual((d.level, d.manual, d.resume_at), (ms.STOP, False, "2026-12-19T22:00:00"))
+        # The queued update is the baseline at once; the hold carries the wait.
+        row = self.store.watch[f"contract:{CORE}:pending"]
+        self.assertEqual(row["accepted"], row["seen"])
+        # The upgrade lands after the 48-hour cooldown: the resume time stays at +72 hours.
+        self.magi.pending[CORE] = []
+        self.magi.contracts[CORE]["code"] = "v2"
+        d = self.run_check(now=NOW + timedelta(hours=48))
+        self.assertEqual((d.level, d.resume_at), (ms.STOP, "2026-12-19T22:00:00"))
+        self.assertEqual(self.run_check(now=NOW + timedelta(hours=71)).level, ms.STOP)
+        self.assertTrue(self.run_check(now=NOW + timedelta(hours=72)).trading_allowed)
+        self.assertNotIn(ms.HOLD_ITEM, self.store.watch)
+        self.assertTrue(self.run_check(now=NOW + timedelta(hours=73)).trading_allowed)
+
+    def test_an_upgrade_that_lands_late_moves_the_resume_time_later(self):
+        self.baseline()
+        self.magi.pending[POOL] = [{"code": "v2", "activation_height": 5}]
+        self.assertEqual(self.run_check().resume_at, "2026-12-19T22:00:00")
+        self.magi.pending[POOL] = []
+        self.magi.contracts[POOL]["code"] = "v2"
+        d = self.run_check(now=NOW + timedelta(hours=60))
+        self.assertEqual((d.level, d.pools, d.resume_at),
+                         (ms.EXIT_POOL, {POOL}, "2026-12-20T10:00:00"))
+        self.assertEqual(self.run_check(now=NOW + timedelta(hours=72)).level, ms.EXIT_POOL)
+        self.assertTrue(self.run_check(now=NOW + timedelta(hours=84)).trading_allowed)
+
+    def test_owner_change_or_a_mixed_hold_never_ends_by_itself(self):
+        self.baseline()
+        self.magi.contracts[CORE]["owner"] = "someone"
+        self.magi.contracts[POOL]["code"] = "new"
+        d = self.run_check()
+        self.assertEqual((d.level, d.manual), (ms.EXIT_POOL, True))
+        self.assertEqual(self.run_check(now=NOW + timedelta(days=30)).level, ms.EXIT_POOL)
+
+    def test_disable_trading_keeps_an_upgrade_hold(self):
+        self.baseline()
+        self.magi.contracts[CORE]["code"] = "new"
+        self.assertTrue(self.run_check().auto_resume)
+        with self.store.patched():
+            held = ms.disable_trading(None, NOW + timedelta(hours=1))
+        self.assertEqual((held["level"], held["manual"]), (ms.STOP, True))
+        self.assertEqual(self.run_check(now=NOW + timedelta(days=5)).level, ms.STOP)
+
+    def test_disable_trading_with_nothing_held_stops(self):
+        self.baseline()
+        with self.store.patched():
+            ms.disable_trading(None, NOW)
+        d = self.run_check()
+        self.assertEqual((d.level, d.manual), (ms.STOP, True))
+
+    def test_a_hold_made_manual_during_the_cycle_stays(self):
+        self.baseline()
+        self.magi.contracts[CORE]["code"] = "new"
+        self.run_check()
+
+        def operator_first(conn, now):
+            ms.disable_trading(conn, now)
+            return Store.expire_hold(self.store, conn, now)
+
+        self.store.expire_hold = operator_first
+        d = self.run_check(now=NOW + timedelta(hours=25))
+        self.assertEqual((d.level, d.manual), (ms.STOP, True))
+        self.assertIn(ms.HOLD_ITEM, self.store.watch)
+
+    def test_risk_list_release_with_an_unchanged_verdict_stops_until_an_operator(self):
+        self.baseline()
+        for url in NODES:
+            self.magi.nodes[url] = node(commit="c2")
+        get = fetcher([gofile("modules/wasm/x.go")])
+        d = self.run_check(get=get)
+        self.assertEqual((d.level, d.manual), (ms.STOP, True))
+        self.assertEqual(self.store.watch["node:git_commit"]["accepted"], "c1")
+        self.assertEqual(self.run_check(get=get, now=NOW + timedelta(days=5)).level, ms.STOP)
 
     def test_lassecash_owner_change_stops(self):
         self.baseline()
@@ -597,7 +734,9 @@ class CheckTests(unittest.TestCase):
         for url in NODES:
             self.magi.nodes[url] = node(proposals=[{"target": "v2", "activation_epoch": 9}])
         d = self.run_check()
-        self.assertEqual((d.level, d.paid_exit), (ms.FULL_EXIT, True))
+        self.assertEqual((d.level, d.paid_exit, d.manual), (ms.FULL_EXIT, True, True))
+        # A consensus change stays disabled until an operator reactivates trading.
+        self.assertEqual(self.run_check(now=NOW + timedelta(days=30)).level, ms.FULL_EXIT)
 
     def test_processing_suspended_is_a_full_exit(self):
         self.baseline()
@@ -708,10 +847,11 @@ def decision(level, pools=(POOL,), paid=False):
 
 
 class PlanTests(unittest.TestCase):
-    def plan(self, d, positions=None, previous=None, balances=None, bridged=(), **settings):
+    def plan(self, d, positions=None, previous=None, balances=None, bridged=(), refused=None,
+             **settings):
         return ms.plan_exits(d, {POOL: position()} if positions is None else positions,
                              previous or {}, balances or {"hbd": 0, "hive": 0}, list(bridged),
-                             safety(**settings), ms.SHADOW)
+                             safety(**settings), ms.SHADOW, refused)
 
     def test_stop_plans_nothing(self):
         self.assertEqual(self.plan(decision(ms.STOP)), [])
@@ -737,6 +877,19 @@ class PlanTests(unittest.TestCase):
     def test_full_exit_waits_for_pools_before_withdrawing(self):
         steps = self.plan(decision(ms.FULL_EXIT, paid=True), balances={"hbd": 9_000, "hive": 1})
         self.assertEqual([s.kind for s in steps], [ms.STEP_REMOVE])
+
+    def test_full_exit_with_a_skipped_removal_still_sends_hbd_and_hive_home(self):
+        balances = {"hbd": 9_000, "hive": 2_500}
+        refused = self.plan(decision(ms.FULL_EXIT), balances=balances,
+                            refused={POOL: "dry run refused: paused"})
+        moved = self.plan(decision(ms.FULL_EXIT), balances=balances,
+                          positions={POOL: position(r1=10**10 * 106 // 100)},
+                          previous={POOL: position()})
+        for steps in (refused, moved):
+            self.assertEqual([(s.kind, s.target, s.status) for s in steps],
+                             [(ms.STEP_REMOVE, POOL, ms.SKIPPED), (ms.STEP_WITHDRAW, "hbd", ms.SHADOW),
+                              (ms.STEP_WITHDRAW, "hive", ms.SHADOW)])
+        self.assertEqual(refused[0].reason, "dry run refused: paused")
 
     def test_full_exit_sends_hbd_and_hive_home_keeping_one_hbd(self):
         steps = self.plan(decision(ms.FULL_EXIT), positions={POOL: position(lp=0)},
@@ -793,16 +946,25 @@ class RunExitTests(unittest.TestCase):
         self.store = Store()
         self.magi = FakeMagi()
         self.sent = []
+        self.fail_with = None
 
     def broadcast(self, op_id, body):
+        if self.fail_with:
+            raise RuntimeError(self.fail_with)
         self.sent.append((op_id, body))
         return {"trx_id": f"t{len(self.sent)}"}
 
-    def run_exits(self, d, act=False, now=NOW):
+    def run_exits(self, d, act=False, now=NOW, balances=None):
         d.positions = {POOL: position()}
-        d.previous_positions, d.balances = {}, {"hbd": 0, "hive": 0}
+        d.previous_positions, d.balances = {}, balances or {"hbd": 0, "hive": 0}
         with self.store.patched():
             return ms.run_exits(FakeDB(), self.magi, safety(act=act), d, self.broadcast, now)
+
+    def settle(self, now, find=None, expired=None):
+        out = io.StringIO()
+        with self.store.patched(), contextlib.redirect_stdout(out):
+            ms.settle_exits(FakeDB(), self.magi, now, find=find, expired=expired)
+        return out.getvalue()
 
     def test_act_off_logs_shadow_and_signs_nothing(self):
         self.run_exits(decision(ms.EXIT_POOL))
@@ -842,6 +1004,69 @@ class RunExitTests(unittest.TestCase):
             ms.settle_exits(FakeDB(), self.magi, NOW)
         self.assertEqual(self.store.exits[1]["status"], ms.CONFIRMED)
 
+    def test_a_shadow_row_does_not_hold_back_the_live_exit(self):
+        self.run_exits(decision(ms.EXIT_POOL))  # act off: SHADOW
+        self.run_exits(decision(ms.EXIT_POOL), act=True, now=NOW + timedelta(hours=1))
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual([r["status"] for r in self.store.exits.values()],
+                         [ms.SHADOW, ms.BROADCAST])
+
+    def test_full_exit_with_a_refused_removal_withdraws_in_the_same_cycle(self):
+        self.magi.refuse_dry_run = "pool paused"
+        self.run_exits(decision(ms.FULL_EXIT), act=True, balances={"hbd": 9_000, "hive": 2_500})
+        self.assertEqual([op for op, _ in self.sent], ["vsc.withdraw", "vsc.withdraw"])
+        self.assertEqual((self.store.exits[1]["step"], self.store.exits[1]["status"]),
+                         (ms.STEP_REMOVE, ms.SKIPPED))
+
+    def test_broadcast_exit_with_no_verdict_fails_after_expiry_and_is_sent_again(self):
+        self.run_exits(decision(ms.EXIT_POOL), act=True)
+        self.settle(NOW + timedelta(minutes=20), expired=Mock(return_value=True))
+        self.assertEqual(self.store.exits[1]["status"], ms.BROADCAST)  # inside CONFIRM_TIMEOUT
+        not_yet = Mock(return_value=False)
+        self.settle(NOW + timedelta(minutes=40), expired=not_yet)
+        self.assertEqual(self.store.exits[1]["status"], ms.BROADCAST)  # not expired yet
+        not_yet.assert_called_once_with(NOW)
+        self.settle(NOW + timedelta(minutes=40), expired=Mock(return_value=True))
+        self.assertEqual((self.store.exits[1]["status"], self.store.exits[1]["error_message"]),
+                         (ms.FAILED, ms.NO_VERDICT))
+        self.run_exits(decision(ms.EXIT_POOL), act=True, now=NOW + timedelta(minutes=45))
+        self.assertEqual(len(self.sent), 2)
+
+    def test_a_stale_unsettled_exit_alerts(self):
+        self.run_exits(decision(ms.EXIT_POOL), act=True)
+        out = self.settle(NOW + timedelta(hours=7))  # no expiry check: the row waits
+        self.assertIn("ALERT: stuck BROADCAST Magi exit id=1", out)
+        self.assertEqual(self.store.exits[1]["status"], ms.BROADCAST)
+        self.assertNotIn("ALERT", self.settle(NOW + timedelta(hours=1)))
+
+    def test_pending_exit_resolves_through_history(self):
+        self.fail_with = "read timeout"
+        self.run_exits(decision(ms.EXIT_POOL), act=True)
+        self.assertEqual(self.store.exits[1]["status"], ms.PENDING)
+        out = self.settle(NOW + timedelta(minutes=40), find=Mock(side_effect=RuntimeError("lags")))
+        self.assertEqual(self.store.exits[1]["status"], ms.PENDING)
+        self.assertIn("stays PENDING: lags", out)
+        find = Mock(return_value="t9")
+        self.settle(NOW + timedelta(minutes=40), find=find)
+        self.assertEqual((self.store.exits[1]["status"], self.store.exits[1]["trx_id"]),
+                         (ms.BROADCAST, "t9"))
+        row = find.call_args.args[0]
+        self.assertEqual((row["op_id"], json.loads(row["body_json"])["action"]),
+                         ("vsc.call", "remove_liquidity"))
+
+    def test_pending_exit_proven_absent_fails_and_is_sent_again(self):
+        self.fail_with = "read timeout"
+        self.run_exits(decision(ms.EXIT_POOL), act=True)
+        find = Mock(return_value=None)
+        self.settle(NOW + timedelta(minutes=10), find=find)
+        find.assert_not_called()  # inside CONFIRM_TIMEOUT
+        out = self.settle(NOW + timedelta(hours=7), find=find)
+        self.assertEqual(self.store.exits[1]["status"], ms.FAILED)
+        self.assertNotIn("ALERT", out)
+        self.fail_with = None
+        self.run_exits(decision(ms.EXIT_POOL), act=True, now=NOW + timedelta(hours=7))
+        self.assertEqual(self.store.exits[2]["status"], ms.BROADCAST)
+
 
 class SettingsTests(unittest.TestCase):
     def test_everything_is_off_by_default(self):
@@ -879,6 +1104,11 @@ class SourceGuardTests(unittest.TestCase):
         self.assertEqual(module.count("accept_all("), 1)
         self.assertEqual(runner.count("clear_hold("), 1)  # inside operator_command
         self.assertEqual(runner.count("accept_all("), 1)
+        # The one other way a hold ends: expire_hold, gated on hold_expired.
+        self.assertEqual(module.count("DELETE FROM magi_watch"), 2)
+        expire = module[module.index("def expire_hold("):module.index("def disable_trading(")]
+        self.assertIn("if not hold_expired(held, now):", expire)
+        self.assertEqual(module.count("expire_hold("), 2)  # its definition and check()
 
 
 # --- the runner ---------------------------------------------------------------------------
@@ -903,7 +1133,8 @@ class RunnerTests(unittest.TestCase):
             for name in ("settle_trips", "alert_stuck_trips", "trade"):
                 mocks[name] = stack.enter_context(patch.object(job, name))
             for name, value in (("guarded_check", d), ("settle_exits", None), ("run_exits", None),
-                                ("accept_all", 3), ("load_hold", None), ("clear_hold", 1)):
+                                ("accept_all", 3), ("load_hold", None), ("clear_hold", 1),
+                                ("disable_trading", {"level": ms.STOP, "manual": True})):
                 mocks[name] = stack.enter_context(patch.object(ms, name, return_value=value))
             rt["db2"].engine.begin.return_value = contextlib.nullcontext(object())
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
@@ -927,6 +1158,17 @@ class RunnerTests(unittest.TestCase):
         mocks, _ = self.run_job(self.on, level=ms.EXIT_POOL)
         mocks["run_exits"].assert_called_once()
         mocks["trade"].assert_not_called()
+        # Exit rows settle through the Hive history and the expiry check.
+        kwargs = mocks["settle_exits"].call_args.kwargs
+        self.assertTrue(callable(kwargs["find"]) and callable(kwargs["expired"]))
+
+    def test_disable_trading_runs_and_exits(self):
+        mocks, _ = self.run_job(self.on, argv=["--disable-trading"])
+        mocks["disable_trading"].assert_called_once()
+        mocks["clear_hold"].assert_not_called()
+        mocks["guarded_check"].assert_not_called()
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.run_job(self.on, argv=["--disable-trading", "--clear-stop"])
 
     def test_safety_runs_even_with_the_arbitrage_off(self):
         mocks, _ = self.run_job({"magi_safety": {"enabled": True}}, level=ms.EXIT_POOL)
@@ -960,6 +1202,74 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(mocks["guarded_check"].call_args.kwargs["risk_check"], "checker")
         mocks, _ = self.run_job(self.on)
         self.assertIsNone(mocks["guarded_check"].call_args.kwargs["risk_check"])
+
+
+# --- database helpers ---------------------------------------------------------------
+_DB_ENGINE = None
+_DB_SKIP_REASON = ""
+try:
+    import dataset
+    from hivesbi.settings import Config
+
+    _DB_ENGINE = dataset.connect(Config.load()["databaseConnector2"]).engine
+    with _DB_ENGINE.connect() as _probe:
+        if not _probe.exec_driver_sql("SHOW TABLES LIKE 'magi_exit_log'").fetchall():
+            _DB_SKIP_REASON = "magi_exit_log missing; apply sql/20261216_magi_safety.sql"
+            _DB_ENGINE = None
+except Exception as exc:  # pragma: no cover - environment dependent
+    _DB_SKIP_REASON = f"sbi database unavailable: {exc}"
+    _DB_ENGINE = None
+
+
+@unittest.skipIf(_DB_ENGINE is None, _DB_SKIP_REASON)
+class DBTests(unittest.TestCase):
+    def setUp(self):
+        self.conn = _DB_ENGINE.connect()
+        self.trans = self.conn.begin()
+        self.conn.exec_driver_sql("DELETE FROM magi_exit_log")
+        self.conn.exec_driver_sql("DELETE FROM magi_watch WHERE item = %s", (ms.HOLD_ITEM,))
+
+    def tearDown(self):
+        self.trans.rollback()
+        self.conn.close()
+
+    def insert(self, status, kind=ms.STEP_REMOVE, target=POOL, at=NOW):
+        step = ms.ExitStep(kind, target, "1", status, "r", op_id="vsc.call", body={"a": 1})
+        return ms.insert_exit_row(self.conn, step, ms.EXIT_POOL, at)
+
+    def test_recent_exit_targets_splits_live_rows_from_log_only_rows(self):
+        old = NOW - timedelta(hours=7)
+        self.insert(ms.PENDING, at=old)
+        self.insert(ms.BROADCAST, target="p1", at=old)
+        self.insert(ms.SHADOW, target=ROUTER)
+        self.insert(ms.SHADOW, target="p2", at=old)
+        self.insert(ms.SKIPPED, kind=ms.STEP_WITHDRAW, target="hbd")
+        self.insert(ms.SKIPPED, target="p3")
+        self.insert(ms.FAILED, target="p4")
+        in_flight, logged = ms.recent_exit_targets(self.conn, NOW)
+        self.assertEqual(in_flight, {(ms.STEP_REMOVE, POOL), (ms.STEP_REMOVE, "p1")})
+        self.assertEqual(logged, {(ms.STEP_REMOVE, ROUTER), (ms.STEP_WITHDRAW, "hbd")})
+
+    def test_exit_rows_carry_the_op_and_body(self):
+        row_id = self.insert(ms.PENDING)
+        (row,) = ms.exit_rows_with_status(self.conn, (ms.PENDING, ms.BROADCAST))
+        self.assertEqual((row["id"], row["step"], row["target"], row["op_id"]),
+                         (row_id, ms.STEP_REMOVE, POOL, "vsc.call"))
+        self.assertEqual(json.loads(row["body_json"]), {"a": 1})
+
+    def test_expire_hold_deletes_only_an_expired_upgrade_hold(self):
+        upgrade = ms.Finding(ms.STOP, "u", "", resume_at=NOW.isoformat(timespec="seconds"))
+        ms.save_hold(self.conn, ms.most_serious([upgrade]), NOW)
+        self.assertFalse(ms.expire_hold(self.conn, NOW - timedelta(minutes=1)))
+        self.assertTrue(ms.expire_hold(self.conn, NOW))
+        self.assertIsNone(ms.load_hold(self.conn))
+        ms.save_hold(self.conn, ms.most_serious([upgrade, ms.Finding(ms.STOP, "o", "")]), NOW)
+        self.assertFalse(ms.expire_hold(self.conn, NOW + timedelta(days=5)))
+
+    def test_disable_trading_saves_a_manual_stop(self):
+        held = ms.disable_trading(self.conn, NOW)
+        self.assertEqual((held["level"], held["manual"]), (ms.STOP, True))
+        self.assertEqual(ms.load_hold(self.conn)["manual"], True)
 
 
 if __name__ == "__main__":

@@ -127,7 +127,7 @@ CREATE TABLE `lassecash_votes` (
 
 CREATE TABLE `lassecash_arb_log` (
   `id` bigint(20) UNSIGNED NOT NULL AUTO_INCREMENT,
-  `status` enum('SHADOW','PENDING','BROADCAST','CONFIRMED','FAILED') NOT NULL,
+  `status` enum('SHADOW','PENDING','BROADCAST','CONFIRMED','FAILED','PAUSED') NOT NULL,
   `account` varchar(16) NOT NULL,
   `direction` varchar(16) NOT NULL,
   `quoted_block` bigint(20) DEFAULT NULL,

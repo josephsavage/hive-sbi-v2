@@ -119,6 +119,7 @@ PENDING = "PENDING"
 BROADCAST = "BROADCAST"
 CONFIRMED = "CONFIRMED"
 FAILED = "FAILED"
+PAUSED = "PAUSED"      # a run that made no trip after a front-run streak; holds no trip
 
 # Outcome flags.
 MATCHED = "matched"
@@ -709,6 +710,21 @@ def insert_trip_row(conn, status, settings, direction, quoted_block, reserves, b
     return result.lastrowid
 
 
+def insert_pause_row(conn, settings, now, reason):
+    """Record one paused run as a PAUSED row and return its id. The row holds no trip."""
+    result = conn.exec_driver_sql(
+        """
+        INSERT INTO lassecash_arb_log
+            (status, account, direction, intended_hbd_in, intended_lc_mid,
+             intended_sell_units, intended_hbd_out, intended_profit, fail_reason,
+             settled_at, created_at, updated_at)
+        VALUES (%s, %s, '', 0, 0, 0, 0, 0, %s, %s, %s, %s)
+        """,
+        (PAUSED, settings.account, reason[:1000], now, now, now),
+    )
+    return result.lastrowid
+
+
 def update_trip_row(conn, row_id, now, **fields):
     """Set `fields` and updated_at on one trip row."""
     assignments = ", ".join(f"{name} = %s" for name in fields)
@@ -735,15 +751,23 @@ def unsettled_trip_count(conn):
 
 
 def recent_flags(conn, limit=2):
-    """outcome_flag of the last `limit` settled trips, newest first."""
+    """The last `limit` entries of the outcome record, newest first.
+
+    A settled trip gives its outcome_flag. A PAUSED row gives PAUSED, so the
+    pause it records ends the streak that caused it.
+    """
     rows = conn.exec_driver_sql(
-        "SELECT outcome_flag FROM lassecash_arb_log WHERE status IN (%s, %s) "
-        "AND outcome_flag IS NOT NULL ORDER BY settled_at DESC, id DESC LIMIT %s",
-        (CONFIRMED, FAILED, limit),
+        "SELECT status, outcome_flag FROM lassecash_arb_log "
+        "WHERE (status IN (%s, %s) AND outcome_flag IS NOT NULL) OR status = %s "
+        "ORDER BY settled_at DESC, id DESC LIMIT %s",
+        (CONFIRMED, FAILED, PAUSED, limit),
     ).fetchall()
-    return [r[0] for r in rows]
+    return [PAUSED if r[0] == PAUSED else r[1] for r in rows]
 
 
 def front_run_streak(flags):
-    """True when the newest two settled trips were both front-run or sandwich."""
+    """True when the newest two entries are both front-run or sandwich flags.
+
+    A PAUSED entry is not a flag, so a pause between two flags breaks the streak.
+    """
     return len(flags) >= 2 and all(f in FRONT_RUN_FLAGS for f in flags[:2])

@@ -1,4 +1,6 @@
 # Production package versions captured from the VPS on 2026-04-30.
+# anthropic: the version the Magi risk check was checked against on 2026-12-18.
+anthropic==2.22.0
 dataset==1.6.2
 hive-nectar==0.2.12
 mysqlclient==2.2.7

@@ -16,8 +16,10 @@ Runs last in sbirunner.sh. Each run:
                    hivesbi/lassecash_arb.py for the sizing rules), dry-run it on
                    Magi, and broadcast it as one Hive transaction (buy,
                    allowance, sell) when the dry-run profit clears the floor.
-                   No trip goes out while an earlier one is unsettled, or after
-                   two front-run or sandwich flags in a row (one cycle's pause).
+                   No trip goes out while an earlier one is unsettled. After
+                   two front-run or sandwich flags in a row, the run writes a
+                   PAUSED row and makes no trip; that row ends the streak, so
+                   the pause lasts one run.
                    The job never waits for the verdict: the next run settles.
 
 0. safety      - before anything else, the Magi safety check
@@ -31,9 +33,18 @@ Runs last in sbirunner.sh. Each run:
 A failed phase prints its error and the next phase still runs. A failed
 safety check never lets the trade phase run.
 
+One instance at a time (ruling of 2026-12-18, see
+docs/agent/memory/lassecash-single-instance.md): the job runs only from
+sbirunner.sh. Never run it by hand while the runner loops: the unsettled-trip
+check, the PENDING insert and the exit write-ahead take no lock, so two
+instances can send two trips on one quote. The operator commands below sign
+nothing and return before any phase, so they are safe to run by hand.
+
 Operator commands (run by hand, then exit):
   --accept-baseline  make every value last seen the accepted baseline
   --clear-stop       lift a held stop or exit; the next cycle checks again
+  --disable-trading  hold a stop that only --clear-stop lifts; a held
+                     contract-upgrade stop then no longer ends by itself
 
 Config (config.json, block `lassecash_arb`): `enabled` turns the job on;
 `broadcast` lets it sign. With broadcast off the job records the trip it
@@ -65,6 +76,7 @@ from hivesbi.lassecash_arb import (
     FAILED,
     LEGS_BOTH,
     LEGS_NONE,
+    PAUSED,
     PENDING,
     ROUTER_ACTION,
     SANDWICH_WINDOW_BLOCKS,
@@ -80,6 +92,7 @@ from hivesbi.lassecash_arb import (
     flag_outcome,
     front_run_streak,
     haircut,
+    insert_pause_row,
     insert_trip_row,
     milli_to_hbd,
     other_swaps,
@@ -143,31 +156,71 @@ def is_trip_op(op, account, first_call):
     )
 
 
-def find_broadcast(hv, settings, row, account_history):
-    """Return the trx_id that carried a PENDING trip, or None when history proves it absent.
+def is_exit_op(op, account, op_id, body):
+    """True when a history op is the account's custom_json with this exit's id and body."""
+    if op.get("id") != op_id or account not in (op.get("required_auths") or []):
+        return False
+    sent = op.get("json")
+    if isinstance(sent, str):
+        try:
+            sent = json.loads(sent)
+        except ValueError:
+            return False
+    return sent == body
+
+
+def expiration_margin(attempted):
+    """The time past which a transaction sent at `attempted` can no longer be included."""
+    return attempted + timedelta(seconds=TX_EXPIRATION_S) + BROADCAST_SEARCH_MARGIN
+
+
+def tx_expired(hv, attempted):
+    """True when the last irreversible block is past the expiration margin of `attempted`."""
+    return last_irreversible_time(hv) > expiration_margin(attempted)
+
+
+def find_in_history(hv, account, attempted, matches, account_history):
+    """Return the trx_id of the op that `matches`, or None when history proves it absent.
 
     account_history(name) yields the account's custom_json ops, newest first.
     None is returned only from a history that covers the transaction's whole
     life, as in hsbi_lassecash_vote: the last irreversible block is past the
     expiration, and the walk reached an op older than the search start.
-    Otherwise HistoryNotCovered is raised and the row stays PENDING.
+    Otherwise HistoryNotCovered is raised and the row stays as it is.
     """
-    attempted = row["broadcast_at"] or row["updated_at"]
     since = attempted - BROADCAST_SEARCH_MARGIN
-    expired = attempted + timedelta(seconds=TX_EXPIRATION_S) + BROADCAST_SEARCH_MARGIN
+    expired = expiration_margin(attempted)
     irreversible = last_irreversible_time(hv)
     if irreversible <= expired:
         raise HistoryNotCovered(
             f"last irreversible block {irreversible:%Y-%m-%d %H:%M:%S} is not past "
             f"the expiration margin {expired:%Y-%m-%d %H:%M:%S}"
         )
-    first_call = json.loads(row["calls_json"])[0]
-    for op in account_history(settings.account):
+    for op in account_history(account):
         if chain_time(op["timestamp"]) < since:
             return None
-        if is_trip_op(op, settings.account, first_call):
+        if matches(op):
             return op["trx_id"]
     raise HistoryNotCovered(f"account history ends after {since:%Y-%m-%d %H:%M:%S}")
+
+
+def find_broadcast(hv, settings, row, account_history):
+    """Return the trx_id that carried a PENDING trip, or None when history proves it absent."""
+    first_call = json.loads(row["calls_json"])[0]
+    return find_in_history(hv, settings.account, row["broadcast_at"] or row["updated_at"],
+                           lambda op: is_trip_op(op, settings.account, first_call),
+                           account_history)
+
+
+def find_exit_broadcast(hv, settings, row, account_history):
+    """Return the trx_id that carried an unsettled Magi exit row, or None when history proves it absent.
+
+    run_exits writes the row's updated_at at the broadcast.
+    """
+    body = json.loads(row["body_json"])
+    return find_in_history(hv, settings.account, row["updated_at"],
+                           lambda op: is_exit_op(op, settings.account, row["op_id"], body),
+                           account_history)
 
 
 def read_balances(magi, settings):
@@ -215,6 +268,12 @@ def _settle_broadcast(row, magi, settings, now):
     after = read_balances(magi, settings)
     intent = _intent(row)
     legs, actual = classify_legs(intent, json.loads(row["balances_before"]), after)
+    if verdict["status"] == FAILED and legs == LEGS_NONE:
+        # Magi's verdict decides the status. The balances rose from another
+        # source, such as a curation claim or an exit's pool proceeds.
+        legs = LEGS_BOTH
+        actual = {"hbd_in": 0, "lc_mid": 0, "hbd_out": 0, "profit": 0}
+        notes.append("Magi FAILED but balances rose; inflow from another source")
 
     trx_block = verdict["height"]
     swaps = []
@@ -324,8 +383,12 @@ def trade(db2, magi, settings, head_block, broadcast_trip, now=None):
         print(f"{LOG}: {unsettled} earlier trip(s) not settled yet; no trip this run")
         return None
     if front_run_streak(flags):
+        # The PAUSED row is the newest entry recent_flags reads, so it ends
+        # the streak: the next run trades again.
+        with db2.engine.begin() as conn:
+            insert_pause_row(conn, settings, now, "the last two trips were front-run or sandwiched")
         print(f"{LOG}: the last two trips were front-run; pausing one cycle")
-        return None
+        return PAUSED
 
     quoted_block = head_block()
     core = core_pool_from_state(magi.get_state(settings.core_contract_id, CORE_STATE_KEYS))
@@ -430,11 +493,11 @@ def trade(db2, magi, settings, head_block, broadcast_trip, now=None):
 
 
 def operator_command(db2, args, now=None):
-    """--accept-baseline and --clear-stop. Returns True when one ran."""
+    """--accept-baseline, --clear-stop and --disable-trading. Returns True when one ran."""
     from hivesbi import magi_safety
 
     now = now or utcnow()
-    if not (args.accept_baseline or args.clear_stop):
+    if not (args.accept_baseline or args.clear_stop or args.disable_trading):
         return False
     with db2.engine.begin() as conn:
         if args.accept_baseline:
@@ -444,6 +507,9 @@ def operator_command(db2, args, now=None):
             held = magi_safety.load_hold(conn)
             magi_safety.clear_hold(conn)
             print(f"{LOG}: cleared the held stop: {json.dumps(held) if held else 'none was held'}")
+        if args.disable_trading:
+            held = magi_safety.disable_trading(conn, now)
+            print(f"{LOG}: trading disabled until --clear-stop: {json.dumps(held)}")
     return True
 
 
@@ -452,8 +518,12 @@ def run(argv=None):
     parser = argparse.ArgumentParser(description="LASSECASH arbitrage and Magi safety check")
     parser.add_argument("--accept-baseline", action="store_true",
                         help="accept every watched value last seen as the new baseline")
-    parser.add_argument("--clear-stop", action="store_true",
-                        help="lift a held stop or exit")
+    hold = parser.add_mutually_exclusive_group()
+    hold.add_argument("--clear-stop", action="store_true",
+                      help="lift a held stop or exit")
+    hold.add_argument("--disable-trading", action="store_true",
+                      help="hold a stop that only --clear-stop lifts, also over a "
+                           "contract-upgrade stop that would end by itself")
     args = parser.parse_args([] if argv is None else argv)
     # Imported here so the module's logic can be tested without nectar.
     from hivesbi import magi_safety
@@ -520,6 +590,12 @@ def run(argv=None):
     def find(row):
         return find_broadcast(hv, settings, row, account_history)
 
+    def find_exit(row):
+        return find_exit_broadcast(hv, settings, row, account_history)
+
+    def expired(sent):
+        return tx_expired(hv, sent)
+
     db2 = rt["db2"]
     decision = None
     if safety.enabled:
@@ -528,9 +604,12 @@ def run(argv=None):
                                              risk_check=risk_check)
         print(f"{LOG}: safety level {decision.name}"
               + "".join(f"\n{LOG}:   {r}" for r in decision.reasons[-10:]))
+        if decision.auto_resume:
+            print(f"{LOG}: contract-upgrade hold: trading resumes at {decision.resume_at} UTC "
+                  f"unless an operator runs --disable-trading (or --clear-stop to resume now)")
 
     def exits():
-        magi_safety.settle_exits(db2, magi, utcnow())
+        magi_safety.settle_exits(db2, magi, utcnow(), find=find_exit, expired=expired)
         if decision.level >= magi_safety.EXIT_POOL:
             magi_safety.run_exits(db2, magi, safety, decision, broadcast_exit, utcnow())
 

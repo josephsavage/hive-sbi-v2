@@ -8,7 +8,7 @@ On 2026-12-16 the lead developer (josephsavage) ruled that the LASSECASH arbitra
 
 He also ruled that a failed leg does **not** pause trading, because the account already holds both HBD and LASSECASH. The log records which legs failed (`failed_legs`: `none`, `buy`, `sell`, `both`) so one-sided failures can be counted if they turn out more common than expected.
 
-The one pause in the job is after two `front_run` or `sandwich` flags in a row (one cycle). That pause was proposed in the plan, not asked for; revisit it if it skips good trips.
+The one pause in the job is after two `front_run` or `sandwich` flags in a row (one cycle). The run that pauses writes a `PAUSED` row, and that row ends the streak, so the next run trades again. That pause was proposed in the plan, not asked for; revisit it if it skips good trips.
 
 **Why:** a dry run and the real transaction see different pool states when another swap lands first. The log is how that cost is measured.
 

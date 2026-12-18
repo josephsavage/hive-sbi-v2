@@ -23,6 +23,15 @@ on 2026-12-16 ("Build it"). The rules, in short:
   pauses. Later runs compare against it. A change that raises the level to
   stop or above is held until an operator accepts the new baseline
   (--accept-baseline) and clears the stop (--clear-stop).
+- One kind of hold ends on its own (ruling of 2026-12-18): a hold that comes
+  only from contract upgrades (a watched contract's code, or its queued
+  update, changed). Magi holds a queued contract update for a 48-hour
+  cooldown, so the hold resumes trading 24 hours after the upgrade lands:
+  72 hours after a queued update is first seen, and at least 24 hours after
+  the code change. The operator can resume early (--clear-stop) or make the
+  hold manual (--disable-trading). Every other hold, including a consensus
+  change (Magi applies it about an hour after it merges) and its withdrawal,
+  stays until an operator clears it.
 - Hard rules decide most changes on their own (see the tables below). A node
   release is also read file by file: tests and docs are logged only; files on
   the risk lists go to a Claude risk check (claude-opus-5-5, effort high,
@@ -30,8 +39,10 @@ on 2026-12-16 ("Build it"). The rules, in short:
 - The risk check can only add safety. Its verdict maps to a level through
   level_for_verdict, and the cycle takes the most serious of that and the hard
   rules (most_serious). No verdict can lower a level, lift a held stop or
-  restart trading; a failed or unclear check counts as a risk sign, because a
-  Magi rule change can take effect about an hour after it merges.
+  restart trading: a release on a risk-list file stops trading until an
+  operator clears it, whatever the verdict. A failed or unclear check counts
+  as a risk sign, because a Magi rule change can take effect about an hour
+  after it merges.
 - Leaving a pool costs no fee, so any risk sign on a pool, the router or a
   contract-execution file pulls the liquidity. Leaving Magi for BTC, ETH or
   USDC costs a bridge fee, so it needs a hard rule, a live consensus change, a
@@ -60,11 +71,12 @@ import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from hivesbi.lassecash import CUSTOM_JSON_ID, DEFAULT_CONTRACT_ID, DEFAULT_VOTER, NET_ID
 from hivesbi.lassecash_arb import (
     ALTERA_POOL_ID,
+    CONFIRM_TIMEOUT,
     ROUTER_ID,
     TOKEN_ID,
     build_call_json,
@@ -112,6 +124,9 @@ PAUSE_FILES = "pause"
 LOG_ONLY_FILES = "log_only"
 CATEGORY_RANK = {LOG_ONLY_FILES: 0, PAUSE_FILES: 1, STOP_FILES: 2, EXIT_ALTERA_FILES: 3,
                  FULL_EXIT_FILES: 4}
+# The categories a risk list names. A release on one of them stops trading until
+# an operator clears it, whatever the verdict (ruling of 2026-12-18).
+RISK_LIST_CATEGORIES = (STOP_FILES, EXIT_ALTERA_FILES, FULL_EXIT_FILES)
 DEFAULT_RISK_PATHS = {
     FULL_EXIT_FILES: (
         "consensusversion", "system-config", "params", "gateway", "tss", "vaultrotation",
@@ -149,8 +164,16 @@ WITHDRAW_JSON_ID = "vsc.withdraw"
 REMOVE_RC_LIMIT = 10_000
 SHADOW_REPEAT_AFTER = timedelta(hours=6)
 STUCK_EXIT_AGE = timedelta(hours=6)
+NO_VERDICT = "no Magi verdict"
 
 HOLD_ITEM = "state:hold"
+
+# A contract-upgrade hold (ruling of 2026-12-18): Magi holds a queued contract
+# update for CONTRACT_UPGRADE_COOLDOWN, and trading resumes RESUME_AFTER_UPGRADE
+# after the upgrade lands.
+CONTRACT_UPGRADE_COOLDOWN = timedelta(hours=48)
+RESUME_AFTER_UPGRADE = timedelta(hours=24)
+UPGRADE_PARTS = ("code", "pending")
 
 
 class RiskCheckError(Exception):
@@ -282,6 +305,9 @@ class Finding:
     detail: str
     pools: tuple = ()
     paid_exit: bool = False
+    # A contract upgrade sets the time (ISO, naive UTC) its hold may end. Empty
+    # means a stop or exit from this finding stays until an operator clears it.
+    resume_at: str = ""
 
 
 @dataclass
@@ -290,6 +316,8 @@ class Decision:
     pools: set = field(default_factory=set)
     paid_exit: bool = False
     reasons: list = field(default_factory=list)
+    manual: bool = False     # only an operator lifts the hold
+    resume_at: str = ""      # when a hold that is not manual ends (ISO, naive UTC)
 
     @property
     def trading_allowed(self):
@@ -299,9 +327,15 @@ class Decision:
     def name(self):
         return LEVEL_NAMES[self.level]
 
+    @property
+    def auto_resume(self):
+        """True when the held level ends by itself at resume_at."""
+        return self.level >= STOP and not self.manual and bool(self.resume_at)
+
     def as_hold(self):
         return {"level": self.level, "pools": sorted(self.pools), "paid_exit": self.paid_exit,
-                "reasons": self.reasons[-20:]}
+                "reasons": self.reasons[-20:], "manual": self.manual,
+                "resume_at": self.resume_at}
 
 
 def most_serious(findings, held=None):
@@ -309,6 +343,10 @@ def most_serious(findings, held=None):
 
     Exits accumulate: pools to leave from every finding, and paid_exit when
     any full-exit finding allows it. Nothing in here can lower a level.
+
+    A finding at stop or above with no resume_at makes the hold manual, and a
+    manual hold stays manual. A contract-upgrade finding can only move the
+    resume time later. A hold saved before these keys existed is manual.
     """
     decision = Decision()
     if held:
@@ -316,16 +354,30 @@ def most_serious(findings, held=None):
         decision.pools = set(held.get("pools") or [])
         decision.paid_exit = bool(held.get("paid_exit"))
         decision.reasons = list(held.get("reasons") or [])
+        decision.manual = bool(held.get("manual", True))
+        decision.resume_at = held.get("resume_at") or ""
     for finding in findings:
         decision.level = max(decision.level, finding.level)
         if finding.level >= EXIT_POOL:
             decision.pools.update(finding.pools)
         if finding.level == FULL_EXIT and finding.paid_exit:
             decision.paid_exit = True
+        if finding.level >= STOP:
+            if finding.resume_at:
+                decision.resume_at = max(decision.resume_at, finding.resume_at)
+            else:
+                decision.manual = True
         reason = f"{LEVEL_NAMES[finding.level]}: {finding.rule}: {finding.detail}"
         if reason not in decision.reasons:
             decision.reasons.append(reason)
     return decision
+
+
+def hold_expired(held, now):
+    """True when a held level came only from contract upgrades and its resume time has passed."""
+    if not held or held.get("manual", True) or not held.get("resume_at"):
+        return False
+    return now >= datetime.fromisoformat(held["resume_at"])
 
 
 def only_adds(before, after):
@@ -364,11 +416,16 @@ def level_for_verdict(category, verdict, min_confidence="high"):
       increased (any other) or unclear/failed:
           full-exit or contract-execution file -> exit_altera (free pool pulls)
           any other risk file                  -> stop
-      unchanged or decreased               -> pause (the one-cycle pause any release gets)
+      unchanged or decreased, at any confidence:
+          a file on a risk list                -> stop, until an operator clears it
+          any other file                       -> pause (the one-cycle pause any release gets)
       fees_changed                         -> at least stop
 
     Every result is a floor the rest of the check cannot lower; none resumes
-    trading or lifts a held stop.
+    trading or lifts a held stop. The model reads public patch text that
+    anyone who can open a pull request upstream can write, so its verdict
+    never lets a release on a risk-list file resume trading (ruling of
+    2026-12-18).
     """
     if category == LOG_ONLY_FILES:
         return NONE, False
@@ -383,7 +440,8 @@ def level_for_verdict(category, verdict, min_confidence="high"):
         level = EXIT_ALTERA if category in (FULL_EXIT_FILES, EXIT_ALTERA_FILES) else STOP
         paid = False
     else:
-        level, paid = PAUSE, False
+        level = STOP if category in RISK_LIST_CATEGORIES else PAUSE
+        paid = False
     if (verdict or {}).get("fees_changed") is True:
         level = max(level, STOP)
     return level, paid
@@ -831,8 +889,25 @@ def observe(magi, settings, get=http_get):
     return observed, findings
 
 
-def change_findings(settings, item, accepted, seen):
-    """The finding for one watched value that differs from its accepted baseline."""
+def upgrade_resume_at(part, seen, now):
+    """When a hold from one contract-upgrade change may end, as ISO naive UTC.
+
+    A newly queued update waits out Magi's cooldown and then 24 hours more.
+    A code change (the upgrade landed), or a queue that emptied, waits 24 hours.
+    """
+    wait = RESUME_AFTER_UPGRADE
+    if part == "pending" and seen not in ("", "[]"):
+        wait += CONTRACT_UPGRADE_COOLDOWN
+    return (now + wait).isoformat(timespec="seconds")
+
+
+def change_findings(settings, item, accepted, seen, now):
+    """The finding for one watched value that differs from its accepted baseline.
+
+    A change to a watched contract's code or queued update is a contract
+    upgrade: its finding carries a resume_at. An owner change is not an
+    upgrade, and its hold stays until an operator clears it.
+    """
     detail = f"{item}: {accepted!r} -> {seen!r}"
     if item.startswith("contract:"):
         _, cid, part = item.split(":", 2)
@@ -841,7 +916,8 @@ def change_findings(settings, item, accepted, seen):
         pools = (cid,) if role == ROLE_POOL else settings.pools if role == ROLE_ROUTER else ()
         what = {"code": "code changed", "owner": "owner changed",
                 "pending": "update queued or withdrawn"}[part]
-        return Finding(level, f"{role} contract {what}", detail, pools=pools)
+        resume_at = upgrade_resume_at(part, seen, now) if part in UPGRADE_PARTS else ""
+        return Finding(level, f"{role} contract {what}", detail, pools=pools, resume_at=resume_at)
     if item == "node:consensus":
         return Finding(FULL_EXIT, "Magi consensus change or proposal", detail,
                        pools=settings.pools, paid_exit=True)
@@ -943,24 +1019,48 @@ def bridge_out_body(asset, amount, address):
                       f"needs manual withdrawal")
 
 
-def plan_exits(decision, positions, previous, balances, bridged, settings, live_status):
+def exit_pools(decision, settings):
+    """The pools this decision empties."""
+    if decision.level < EXIT_POOL:
+        return set()
+    targets = set(decision.pools)
+    if decision.level >= EXIT_ALTERA:
+        targets |= set(settings.pools)
+    return targets
+
+
+def refused_removals(magi, settings, decision):
+    """{pool_id: reason} for each pool removal that Magi's dry run refuses this cycle."""
+    refused = {}
+    for pool_id in sorted(exit_pools(decision, settings)):
+        pos = (getattr(decision, "positions", None) or {}).get(pool_id)
+        if not pos or pos["lp"] <= 0:
+            continue
+        call = remove_liquidity_call(pool_id, pos["lp"], settings.account)
+        rows = magi.simulate_calls(settings.account, [call])
+        if not rows or not rows[-1]["success"]:
+            refused[pool_id] = f"dry run refused: {(rows[-1]['err_msg'] if rows else 'no answer')}"
+    return refused
+
+
+def plan_exits(decision, positions, previous, balances, bridged, settings, live_status,
+               refused=None):
     """The exit steps for this cycle's decision. Pure: reads nothing, signs nothing.
 
     positions: {pool_id: read_pool()} for pools with liquidity; previous: the
     same from the last cycle; balances: {"hbd", "hive"} in milli; bridged:
     [(asset, balance, value_milli or None, address, fee_milli or None)].
-    live_status is SHADOW with act off, PENDING with it on.
+    live_status is SHADOW with act off, PENDING with it on. refused:
+    {pool_id: reason} for removals whose dry run Magi refused this cycle.
 
     Pools come out first. HBD and HIVE go home only in a cycle with no pool
-    left to empty, so the removal's proceeds go with them next cycle.
+    removal that goes out, so a removal's proceeds go with them next cycle. A
+    removal skipped this cycle (its dry run refused, or the price guard) pays
+    out nothing, so it does not hold the withdrawals back.
     """
     steps = []
-    if decision.level < EXIT_POOL:
-        return steps
-    targets = set(decision.pools)
-    if decision.level >= EXIT_ALTERA:
-        targets |= set(settings.pools)
-    for pool_id in sorted(targets):
+    refused = refused or {}
+    for pool_id in sorted(exit_pools(decision, settings)):
         pos = positions.get(pool_id)
         if not pos or pos["lp"] <= 0:
             continue
@@ -970,13 +1070,16 @@ def plan_exits(decision, positions, previous, balances, bridged, settings, live_
                                   f"pool price moved {moved:.1f}% since last cycle; "
                                   f"remove_liquidity has no minimum out, retrying next cycle"))
             continue
+        if pool_id in refused:
+            steps.append(ExitStep(STEP_REMOVE, pool_id, str(pos["lp"]), SKIPPED, refused[pool_id]))
+            continue
         steps.append(ExitStep(STEP_REMOVE, pool_id, str(pos["lp"]), live_status,
                               LEVEL_NAMES[decision.level], op_id=CUSTOM_JSON_ID,
                               body=build_call_json(remove_liquidity_call(pool_id, pos["lp"],
                                                                          settings.account))))
     if decision.level < FULL_EXIT:
         return steps
-    if any(s.kind == STEP_REMOVE for s in steps):
+    if any(s.kind == STEP_REMOVE and s.status != SKIPPED for s in steps):
         return steps
     for asset in ("hbd", "hive"):
         keep = settings.keep_hbd_milli if asset == "hbd" else 0
@@ -1071,8 +1174,35 @@ def save_hold(conn, decision, now):
 
 
 def clear_hold(conn):
-    """Operator: lift a held stop or exit. Only this, never the check, clears it."""
+    """Operator: lift a held stop or exit. Only this, or an expired contract-upgrade hold, clears it."""
     return conn.exec_driver_sql("DELETE FROM magi_watch WHERE item = %s", (HOLD_ITEM,)).rowcount
+
+
+def expire_hold(conn, now):
+    """Delete the hold when hold_expired() is true for it. Returns True when it deleted one.
+
+    The hold is read again under a row lock in the same transaction, so a
+    hold that an operator made manual since the cycle began stays.
+    """
+    row = conn.exec_driver_sql(
+        "SELECT accepted_value FROM magi_watch WHERE item = %s FOR UPDATE", (HOLD_ITEM,)).fetchone()
+    held = json.loads(row[0]) if row and row[0] else None
+    if not hold_expired(held, now):
+        return False
+    conn.exec_driver_sql("DELETE FROM magi_watch WHERE item = %s", (HOLD_ITEM,))
+    return True
+
+
+def disable_trading(conn, now):
+    """Operator: make the held level manual, or hold a manual stop when nothing is held.
+
+    Only --clear-stop lifts the result. Returns the hold as saved.
+    """
+    held = load_hold(conn)
+    decision = most_serious([Finding(STOP, "operator", "trading disabled (--disable-trading)")],
+                            held)
+    save_hold(conn, decision, now)
+    return decision.as_hold()
 
 
 def load_review(conn, from_commit, to_commit):
@@ -1148,27 +1278,38 @@ def update_exit_row(conn, row_id, now, **fields):
 
 
 def recent_exit_targets(conn, now):
-    """(kind, target) pairs that need no new row this cycle.
+    """(in_flight, recently_logged): two sets of (kind, target) pairs.
 
-    Unsettled live exits block a second send. A SHADOW row, or a skipped
-    withdrawal, is logged again only after SHADOW_REPEAT_AFTER, so a stopped
-    runner does not fill the table. A skipped pool removal is not deduplicated:
-    it is retried next cycle.
+    in_flight holds unsettled live exits (PENDING, BROADCAST). They block any
+    new row for the same step, so a step is never sent twice.
+
+    recently_logged holds SHADOW rows and skipped withdrawals younger than
+    SHADOW_REPEAT_AFTER. They block only a new row that would not go out
+    (SHADOW or SKIPPED), so a stopped runner does not fill the table, and a
+    log-only row never holds back a live step. A skipped pool removal is in
+    neither set: it is retried next cycle.
     """
     rows = conn.exec_driver_sql(
-        "SELECT step, target FROM magi_exit_log WHERE status IN (%s, %s) "
+        "SELECT step, target, status FROM magi_exit_log WHERE status IN (%s, %s) "
         "OR (created_at >= %s AND (status = %s OR (status = %s AND step = %s)))",
         (PENDING, BROADCAST, now - SHADOW_REPEAT_AFTER, SHADOW, SKIPPED, STEP_WITHDRAW),
     )
-    return {(r[0], r[1]) for r in rows}
+    in_flight, recently_logged = set(), set()
+    for step, target, status in rows:
+        (in_flight if status in (PENDING, BROADCAST) else recently_logged).add((step, target))
+    return in_flight, recently_logged
+
+
+_EXIT_COLUMNS = ("id", "status", "step", "target", "op_id", "body_json", "trx_id", "created_at",
+                 "updated_at")
 
 
 def exit_rows_with_status(conn, statuses):
     placeholders = ", ".join(["%s"] * len(statuses))
     rows = conn.exec_driver_sql(
-        f"SELECT id, status, trx_id, created_at, updated_at FROM magi_exit_log "
+        f"SELECT {', '.join(_EXIT_COLUMNS)} FROM magi_exit_log "
         f"WHERE status IN ({placeholders}) ORDER BY id", tuple(statuses))
-    return [dict(zip(("id", "status", "trx_id", "created_at", "updated_at"), r)) for r in rows]
+    return [dict(zip(_EXIT_COLUMNS, r)) for r in rows]
 
 
 # --- the cycle ---------------------------------------------------------------------------
@@ -1185,7 +1326,12 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
 
     Reads every watched value, compares it with the accepted baseline, reviews
     any new node release, and records what it saw. A decision of stop or above
-    is held in magi_watch until an operator clears it.
+    is held in magi_watch until an operator clears it, or, for a hold that
+    comes only from contract upgrades, until its resume time passes.
+
+    A contract upgrade becomes the accepted baseline at once: its hold carries
+    the resume time, and a later upgrade is a new finding that can only move
+    that time later.
     """
     observed, findings = observe(magi, settings, get)
     positions, balances = {}, {"hbd": 0, "hive": 0}
@@ -1198,6 +1344,11 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
         hold = load_hold(conn)
         previous = load_positions(conn, settings.account)
     first_run = not any(item != HOLD_ITEM for item in watch)
+    expired = hold_expired(hold, now)
+    if expired:
+        print(f"{LOG}: the contract-upgrade hold ended at {hold['resume_at']}; "
+              f"it was {LEVEL_NAMES[int(hold.get('level', NONE))]}")
+        hold = None
 
     accept_now = []
     if first_run:
@@ -1224,7 +1375,10 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
                 if max((f.level for f in release), default=NONE) <= PAUSE:
                     accept_now.append((item, seen))
                 continue
-            findings.append(change_findings(settings, item, accepted, seen))
+            finding = change_findings(settings, item, accepted, seen, now)
+            findings.append(finding)
+            if finding.resume_at:
+                accept_now.append((item, seen))
 
     decision = most_serious(findings, hold)
     if hold:
@@ -1237,6 +1391,9 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
             accept_item(conn, item, value, now)
         for pos in positions.values():
             save_position(conn, settings.account, pos, now)
+        if expired and not expire_hold(conn, now):
+            # An operator made the hold manual after this cycle read it.
+            decision = most_serious(findings, load_hold(conn))
         if decision.level >= STOP:
             save_hold(conn, decision, now)
 
@@ -1294,23 +1451,21 @@ def run_exits(db2, magi, settings, decision, broadcast_op, now):
 
     bridged = bridged_balances(magi, settings) if decision.level >= FULL_EXIT else []
     live = PENDING if settings.act else SHADOW
+    refused = refused_removals(magi, settings, decision)
     steps = plan_exits(decision, decision.positions, decision.previous_positions,
-                       decision.balances, bridged, settings, live)
+                       decision.balances, bridged, settings, live, refused)
     with db2.engine.begin() as conn:
-        skip = recent_exit_targets(conn, now)
+        in_flight, recently_logged = recent_exit_targets(conn, now)
     for step in steps:
-        if (step.kind, step.target) in skip:
+        key = (step.kind, step.target)
+        if key in in_flight:
             continue
-        if step.kind == STEP_REMOVE and step.status != SKIPPED:
-            call = remove_liquidity_call(step.target, int(step.amount), settings.account)
-            rows = magi.simulate_calls(settings.account, [call])
-            if not rows or not rows[-1]["success"]:
-                step.status = SKIPPED
-                step.reason = f"dry run refused: {(rows[-1]['err_msg'] if rows else 'no answer')}"
+        if step.status != PENDING and key in recently_logged:
+            continue
         with db2.engine.begin() as conn:
             row_id = insert_exit_row(conn, step, decision.level, now)
         if step.status == SKIPPED and step.reason.startswith("ALERT"):
-            print(f"{LOG}: ALERT {step.target}: {step.reason[6:]}")
+            print(f"ALERT: Magi exit {step.kind} {step.target}: {step.reason[6:]}")
         print(f"{LOG}: exit {step.kind} {step.target} {step.amount}: {step.status} ({step.reason})")
         if step.status != PENDING:
             continue
@@ -1332,23 +1487,64 @@ def run_exits(db2, magi, settings, decision, broadcast_op, now):
     return steps
 
 
-def settle_exits(db2, magi, now):
-    """Settle BROADCAST exits from Magi's verdict; print an ALERT for PENDING ones that linger."""
+def _settle_exit(row, magi, now, find, expired):
+    """The update that settles one PENDING or BROADCAST exit row, or None to wait.
+
+    updated_at is when the row was sent: run_exits writes it at the
+    broadcast, and nothing else changes it until the row settles. find may
+    raise when the history cannot prove the answer yet.
+    """
+    sent = row["updated_at"]
+    if row["status"] == PENDING or not row["trx_id"]:
+        if find is None or now - sent < CONFIRM_TIMEOUT:
+            return None
+        trx_id = find(row)
+        if trx_id:
+            return dict(status=BROADCAST, trx_id=trx_id)
+        return dict(status=FAILED, error_message="broadcast expired without reaching the chain")
+    status, error = magi.transaction_verdict(row["trx_id"])
+    if status is not None:
+        return dict(status=status, error_message=(error or None) and error[:1000])
+    if expired is not None and now - sent >= CONFIRM_TIMEOUT and expired(sent):
+        # The next cycle plans the step again from fresh positions and
+        # balances, so a step that did land is not repeated in full.
+        return dict(status=FAILED, error_message=NO_VERDICT)
+    return None
+
+
+def settle_exits(db2, magi, now, find=None, expired=None):
+    """Settle PENDING and BROADCAST exit rows. Prints an ALERT: line for each that lingers.
+
+    find(row) looks a row's transaction up in the account's Hive history. It
+    returns the trx_id, returns None when the history proves the transaction
+    absent, and raises when the history cannot prove either yet. expired(sent)
+    is True once the last irreversible block is past the expiration margin of
+    a transaction sent at `sent`. Without them, rows wait for Magi's verdict.
+
+    - PENDING (the broadcast raised an unclear error), or BROADCAST with no
+      trx_id: after CONFIRM_TIMEOUT, found -> BROADCAST with that trx_id;
+      proven absent -> FAILED.
+    - BROADCAST: Magi's verdict settles it. With no verdict after
+      CONFIRM_TIMEOUT and an expired transaction, the row becomes FAILED, so
+      the next cycle plans the step again.
+    - A row still unsettled STUCK_EXIT_AGE after it was sent prints ALERT:.
+    """
     with db2.engine.begin() as conn:
         rows = exit_rows_with_status(conn, (PENDING, BROADCAST))
     for row in rows:
-        if row["status"] == PENDING:
+        try:
+            update = _settle_exit(row, magi, now, find, expired)
+        except Exception as exc:  # noqa: BLE001 - one row must not block the others
+            print(f"{LOG}: exit row {row['id']} stays {row['status']}: {exc}")
+            update = None
+        if update is None:
             if now - row["updated_at"] >= STUCK_EXIT_AGE:
-                print(f"{LOG}: ALERT exit row {row['id']} PENDING since {row['updated_at']}")
-            continue
-        if not row["trx_id"]:
-            continue
-        status, error = magi.transaction_verdict(row["trx_id"])
-        if status is None:
+                print(f"ALERT: stuck {row['status']} Magi exit id={row['id']} "
+                      f"step={row['step']} target={row['target']} since {row['updated_at']}")
             continue
         with db2.engine.begin() as conn:
-            update_exit_row(conn, row["id"], now, status=status,
-                            error_message=(error or None) and error[:1000])
+            update_exit_row(conn, row["id"], now, **update)
+        print(f"{LOG}: exit row {row['id']} -> {update['status']}")
 
 
 def guarded_check(db2, magi, settings, risk, now, get=http_get, risk_check=None):

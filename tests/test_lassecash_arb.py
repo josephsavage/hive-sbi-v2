@@ -680,6 +680,12 @@ class TripStore:
             **{f"intended_{k}": v for k, v in intent.items()})
         return self.next_id
 
+    def insert_pause(self, conn, settings, now, reason):
+        self.next_id += 1
+        self.rows[self.next_id] = dict(id=self.next_id, status=arb.PAUSED, fail_reason=reason,
+                                       settled_at=now, updated_at=now)
+        return self.next_id
+
     def update(self, conn, row_id, now, **fields):
         self.rows[row_id].update(fields, updated_at=now)
 
@@ -690,6 +696,7 @@ class TripStore:
     def patched(self):
         with contextlib.ExitStack() as stack:
             for name, fn in (("insert_trip_row", self.insert), ("update_trip_row", self.update),
+                             ("insert_pause_row", self.insert_pause),
                              ("trip_rows_with_status", self.with_status),
                              ("unsettled_trip_count", lambda conn: self.unsettled),
                              ("recent_flags", lambda conn: self.flags)):
@@ -757,12 +764,23 @@ class TradeTests(unittest.TestCase):
         self.assertEqual((store.rows[101]["status"], store.rows[101]["error_message"]),
                          (arb.PENDING, "connection reset"))
 
-    def test_unsettled_trip_or_front_run_streak_stops_trading(self):
-        for store in (TripStore(unsettled=1), TripStore(flags=["sandwich", "front_run"])):
-            magi = FakeMagi()
-            result, store, _ = self.trade(magi, store, broadcast=True)
-            self.assertIsNone(result)
-            self.assertEqual((store.rows, magi.simulated), ({}, []))
+    def test_unsettled_trip_stops_trading(self):
+        magi = FakeMagi()
+        result, store, _ = self.trade(magi, TripStore(unsettled=1), broadcast=True)
+        self.assertIsNone(result)
+        self.assertEqual((store.rows, magi.simulated), ({}, []))
+
+    def test_front_run_streak_pauses_and_logs_the_pause(self):
+        magi = FakeMagi()
+        result, store, trip = self.trade(magi, TripStore(flags=["sandwich", "front_run"]),
+                                         broadcast=True)
+        self.assertEqual(result, arb.PAUSED)
+        self.assertEqual([r["status"] for r in store.rows.values()], [arb.PAUSED])
+        self.assertEqual(magi.simulated, [])
+        trip.assert_not_called()
+        # The pause is the newest entry, so the streak is over.
+        result, _, _ = self.trade(FakeMagi(), TripStore(flags=[arb.PAUSED, "sandwich"]))
+        self.assertEqual(result, arb.SHADOW)
 
     def test_no_trip_below_the_reserve_or_floor(self):
         for magi, fields in ((FakeMagi(hbd=100_000), {}),
@@ -834,6 +852,16 @@ class SettleTests(unittest.TestCase):
                          (arb.FAILED, arb.LEGS_BOTH, arb.REFUSED_MIN_OUT))
         self.assertIn("Magi: below the minimum", row["fail_reason"])
 
+    def test_magi_failed_verdict_wins_over_a_balance_inflow(self):
+        magi = FakeMagi()
+        magi.verdict = {"status": "FAILED", "height": 100, "errors": []}
+        magi.after = after(0, 3 * 10**8)  # 3 LASSECASH from another source
+        row = self.settle(magi, [trip_row()])
+        self.assertEqual((row["status"], row["failed_legs"], row["outcome_flag"]),
+                         (arb.FAILED, arb.LEGS_BOTH, arb.UNEXPLAINED))
+        self.assertEqual((row["actual_lc_mid"], row["actual_profit"]), (0, 0))
+        self.assertIn("Magi FAILED but balances rose", row["fail_reason"])
+
     def test_waits_for_a_verdict_then_settles_from_balances(self):
         magi = FakeMagi()
         magi.verdict = {"status": None, "height": None, "errors": []}
@@ -896,6 +924,29 @@ class FindBroadcastTests(unittest.TestCase):
             self.find([self.op(5, payload="other|1")])
         with self.assertRaises(job.HistoryNotCovered):
             self.find([self.op(90)], hv=self.hv(irreversible_lag_s=60 * 60))
+
+    def exit_op(self, minutes_ago, body, op_id="vsc.withdraw", trx="w1"):
+        return {"id": op_id, "required_auths": [ACCOUNT], "trx_id": trx,
+                "timestamp": (NOW - timedelta(minutes=minutes_ago)).isoformat(),
+                "json": json.dumps(body)}
+
+    def test_finds_an_exit_by_its_op_id_and_whole_body(self):
+        body = {"net_id": "vsc-mainnet", "from": f"hive:{ACCOUNT}", "to": f"hive:{ACCOUNT}",
+                "amount": "8.000", "asset": "hbd", "memo": ""}
+        row = {"op_id": "vsc.withdraw", "body_json": json.dumps(body),
+               "updated_at": NOW - timedelta(minutes=30)}
+        ops = [self.exit_op(29, {**body, "amount": "1.000"}, trx="w0"),
+               self.exit_op(29, body, op_id="vsc.call", trx="c0"),
+               self.exit_op(30, body)]
+        found = job.find_exit_broadcast(self.hv(), settings(), row, lambda name: iter(ops))
+        self.assertEqual(found, "w1")
+        absent = job.find_exit_broadcast(self.hv(), settings(), row,
+                                         lambda name: iter([self.exit_op(90, body)]))
+        self.assertIsNone(absent)
+
+    def test_tx_expired(self):
+        self.assertTrue(job.tx_expired(self.hv(), NOW - timedelta(minutes=30)))
+        self.assertFalse(job.tx_expired(self.hv(), NOW - timedelta(minutes=5)))
 
 
 class RunTests(unittest.TestCase):
@@ -1046,6 +1097,30 @@ class DBHelperTests(unittest.TestCase):
         self.insert(arb.SHADOW)
         self.assertEqual(arb.recent_flags(self.conn), ["sandwich", "front_run"])
         self.assertEqual(arb.unsettled_trip_count(self.conn), 0)
+
+    def test_front_run_pause_lasts_one_run(self):
+        for minutes, flag in ((1, "front_run"), (2, "sandwich")):
+            row_id = self.insert()
+            arb.update_trip_row(self.conn, row_id, NOW, status=arb.CONFIRMED, outcome_flag=flag,
+                                failed_legs="none", settled_at=NOW + timedelta(minutes=minutes))
+        db2 = types.SimpleNamespace(engine=types.SimpleNamespace(
+            begin=lambda: contextlib.nullcontext(self.conn)))
+        head_block = Mock(side_effect=AssertionError("trade() reached head_block"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            first = job.trade(db2, FakeMagi(), settings(), head_block, Mock(),
+                              now=NOW + timedelta(minutes=10))
+            self.assertEqual(first, arb.PAUSED)
+            head_block.assert_not_called()
+            self.assertEqual(arb.recent_flags(self.conn), [arb.PAUSED, "sandwich"])
+            self.assertEqual(arb.unsettled_trip_count(self.conn), 0)
+            with self.assertRaisesRegex(AssertionError, "reached head_block"):
+                job.trade(db2, FakeMagi(), settings(), head_block, Mock(),
+                          now=NOW + timedelta(minutes=20))
+        (row,) = self.conn.exec_driver_sql(
+            "SELECT status, direction, intended_profit, fail_reason FROM lassecash_arb_log "
+            "WHERE status = 'PAUSED'").fetchall()
+        self.assertEqual(tuple(row[:3]), (arb.PAUSED, "", 0))
+        self.assertIn("front-run", row[3])
 
 
 if __name__ == "__main__":
