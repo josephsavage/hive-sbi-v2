@@ -1090,6 +1090,13 @@ class BroadcastThrottleTests(unittest.TestCase):
         issuer._install_broadcast_gate()
 
         class _FakeEngineWallet:
+            # nectarengine 0.2.2 Wallet stores its Hive instance as
+            # `blockchain`. Read issuer.hive at access time, because
+            # test_without_the_gate_every_error_passes_unchanged swaps it.
+            @property
+            def blockchain(self):
+                return issuer.hive
+
             def _lookup_then_broadcast(self):
                 log.append("lookup")
                 if lookup_error is not None:
@@ -1272,6 +1279,35 @@ class BroadcastThrottleTests(unittest.TestCase):
             issuer.transfer("zz_recipient", 1.0, asset_symbol="HSBIDAO")
         self.assertEqual(log, [("throttle", account)] * 2)
 
+    def test_real_wallet_init_keeps_the_gated_hive(self):
+        # _broadcast_gate_installed reads the wallet's `blockchain` attribute.
+        # The tests above set it by hand, so this one runs the pinned
+        # Wallet.__init__. A nectarengine upgrade that renames the attribute
+        # fails here, before the gate check quietly reports False.
+        import nectarengine.wallet as engine_wallet_module
+
+        account = "zz_throttle_real_wallet_init"
+        self._isolate_throttle_state(account)
+        issuer = issue_module.TokenIssuer.__new__(issue_module.TokenIssuer)
+        issuer.account_name = account
+        issuer.token_symbol = "HSBIDAO"
+
+        class _FakeHive:
+            def custom_json(self, *args, **kwargs):
+                return {"trx_id": "chain_real_wallet_init"}
+
+        issuer.hive = _FakeHive()
+        issuer._install_broadcast_gate()
+        with patch.object(
+            engine_wallet_module, "Account", lambda *a, **kw: {"name": account}
+        ), patch.object(engine_wallet_module.Wallet, "refresh", lambda self: None):
+            wallet = engine_wallet_module.Wallet(
+                account, api=object(), blockchain_instance=issuer.hive
+            )
+        self.assertIs(wallet.blockchain, issuer.hive)
+        issuer.engine_wallet = wallet
+        self.assertTrue(issuer._broadcast_gate_installed())
+
     def test_real_wallet_timeout_at_broadcast_passes_unchanged(self):
         account = "zz_throttle_real_wallet_timeout"
         self._isolate_throttle_state(account)
@@ -1408,6 +1444,48 @@ class BroadcastThrottleTests(unittest.TestCase):
             issuer.issue("zz_recipient", 1.0)
         self.assertNotIsInstance(caught.exception, issue_module.NotBroadcastError)
         self.assertFalse(issuer._broadcast_gate_installed())
+
+    def test_wallet_without_blockchain_attribute_fails_closed(self):
+        # PR #142 review F1. A wallet that keeps its Hive instance under another
+        # name, and broadcasts through it, bypasses the gate. A timeout after
+        # the node accepted the op must pass unchanged, so the row stays PENDING
+        # and the next cycle does not mint the same tokens again.
+        account = "zz_throttle_no_blockchain_attr"
+        log = []
+        issuer = self._bare_issuer(account, log)
+
+        class _UngatedHive:
+            def custom_json(self, *args, **kwargs):
+                log.append("ungated_custom_json")
+                raise TimeoutError("read timed out after broadcast")
+
+        class _RenamedEngineWallet:
+            def __init__(self):
+                self.hive_instance = _UngatedHive()
+
+            def _lookup_then_broadcast(self):
+                log.append("lookup")
+                return self.hive_instance.custom_json("ssc-mainnet-hive", {})
+
+            def issue(self, *args, **kwargs):
+                return self._lookup_then_broadcast()
+
+            def transfer(self, *args, **kwargs):
+                return self._lookup_then_broadcast()
+
+        issuer.engine_wallet = _RenamedEngineWallet()
+        self.assertFalse(issuer._broadcast_gate_installed())
+        for broadcast in (
+            lambda: issuer.issue("zz_recipient", 1.0),
+            lambda: issuer.transfer("zz_recipient", 1.0, asset_symbol="HSBIDAO"),
+        ):
+            with self.assertRaises(TimeoutError) as caught:
+                broadcast()
+            self.assertNotIsInstance(
+                caught.exception, issue_module.NotBroadcastError
+            )
+            self.assertFalse(never_reached_chain(str(caught.exception)))
+        self.assertEqual(log, ["lookup", "ungated_custom_json"] * 2)
 
 
 class TransientLookupErrorTests(unittest.TestCase):
