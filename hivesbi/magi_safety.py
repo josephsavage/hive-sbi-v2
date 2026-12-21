@@ -73,10 +73,15 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
-from hivesbi.lassecash import CUSTOM_JSON_ID, DEFAULT_CONTRACT_ID, DEFAULT_VOTER, NET_ID
+from hivesbi.lassecash import (
+    CONFIRM_TIMEOUT,
+    CUSTOM_JSON_ID,
+    DEFAULT_CONTRACT_ID,
+    DEFAULT_VOTER,
+    NET_ID,
+)
 from hivesbi.lassecash_arb import (
     ALTERA_POOL_ID,
-    CONFIRM_TIMEOUT,
     ROUTER_ID,
     TOKEN_ID,
     build_call_json,
@@ -371,6 +376,26 @@ def most_serious(findings, held=None):
         if reason not in decision.reasons:
             decision.reasons.append(reason)
     return decision
+
+
+def level_alert(decision):
+    """The ALERT: line for a cycle at stop or above, or None below stop.
+
+    The job prints the line every cycle while the level holds, so an
+    operator who reads the journal sees each held stop, contract-upgrade
+    hold and exit level.
+    """
+    if decision.level < STOP:
+        return None
+    if decision.auto_resume:
+        lift = (f"contract-upgrade hold, trading resumes at {decision.resume_at} UTC "
+                f"unless an operator runs --disable-trading, or --clear-stop to resume now")
+    elif decision.manual:
+        lift = "held until an operator runs --clear-stop"
+    else:
+        lift = "not held"
+    reason = decision.reasons[-1] if decision.reasons else "no reason recorded"
+    return f"ALERT: Magi safety level {decision.name} ({lift}): {reason}"
 
 
 def hold_expired(held, now):
@@ -1030,14 +1055,22 @@ def exit_pools(decision, settings):
 
 
 def refused_removals(magi, settings, decision):
-    """{pool_id: reason} for each pool removal that Magi's dry run refuses this cycle."""
+    """{pool_id: reason} for each pool removal that Magi's dry run refuses this cycle.
+
+    A dry run that raises MagiError counts as refused: the removal is
+    skipped this cycle, and the withdrawals still go out.
+    """
     refused = {}
     for pool_id in sorted(exit_pools(decision, settings)):
         pos = (getattr(decision, "positions", None) or {}).get(pool_id)
         if not pos or pos["lp"] <= 0:
             continue
         call = remove_liquidity_call(pool_id, pos["lp"], settings.account)
-        rows = magi.simulate_calls(settings.account, [call])
+        try:
+            rows = magi.simulate_calls(settings.account, [call])
+        except MagiError as exc:
+            refused[pool_id] = f"dry run failed: {exc}"
+            continue
         if not rows or not rows[-1]["success"]:
             refused[pool_id] = f"dry run refused: {(rows[-1]['err_msg'] if rows else 'no answer')}"
     return refused
@@ -1423,13 +1456,21 @@ def _reviewed(db2, from_commit, to_commit, settings, risk, now, get, risk_check,
 
 
 def bridged_balances(magi, settings):
-    """[(asset, balance, value_milli or None, address, fee_milli)] for configured bridged assets."""
+    """[(asset, balance, value_milli or None, address, fee_milli)] for configured bridged assets.
+
+    An asset whose balance read raises MagiError prints ALERT: and is left
+    out, so the other exit steps still go out this cycle.
+    """
     prices = dict(settings.price_pools)
     out = []
     for asset, token_id, address, fee in settings.bridged:
         if not token_id:
             continue
-        balance = magi.token_balance(token_id, settings.account)
+        try:
+            balance = magi.token_balance(token_id, settings.account)
+        except MagiError as exc:
+            print(f"ALERT: Magi exit: {asset} balance unreadable: {exc}")
+            continue
         value = None
         if balance > 0 and prices.get(asset):
             try:
@@ -1478,7 +1519,11 @@ def run_exits(db2, magi, settings, decision, broadcast_op, now):
                     update_exit_row(conn, row_id, now, status=FAILED, error_message=error[:1000])
                 else:
                     update_exit_row(conn, row_id, now, error_message=error[:1000])
-            print(f"{LOG}: exit broadcast failed: {error}")
+            if never_reached_chain(error):
+                print(f"ALERT: FAILED Magi exit id={row_id} step={step.kind} "
+                      f"target={step.target}: {error}")
+            else:
+                print(f"{LOG}: exit broadcast failed: {error}")
             continue
         trx_id = issue_trx_id(tx or {})
         with db2.engine.begin() as conn:
@@ -1528,6 +1573,8 @@ def settle_exits(db2, magi, now, find=None, expired=None):
       CONFIRM_TIMEOUT and an expired transaction, the row becomes FAILED, so
       the next cycle plans the step again.
     - A row still unsettled STUCK_EXIT_AGE after it was sent prints ALERT:.
+    - A row that settles FAILED prints ALERT:. Every row read here is live:
+      a SHADOW row is never PENDING or BROADCAST.
     """
     with db2.engine.begin() as conn:
         rows = exit_rows_with_status(conn, (PENDING, BROADCAST))
@@ -1544,7 +1591,11 @@ def settle_exits(db2, magi, now, find=None, expired=None):
             continue
         with db2.engine.begin() as conn:
             update_exit_row(conn, row["id"], now, **update)
-        print(f"{LOG}: exit row {row['id']} -> {update['status']}")
+        if update["status"] == FAILED:
+            print(f"ALERT: FAILED Magi exit id={row['id']} step={row['step']} "
+                  f"target={row['target']}: {update.get('error_message') or 'no reason given'}")
+        else:
+            print(f"{LOG}: exit row {row['id']} -> {update['status']}")
 
 
 def guarded_check(db2, magi, settings, risk, now, get=http_get, risk_check=None):

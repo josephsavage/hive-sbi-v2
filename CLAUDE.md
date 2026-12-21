@@ -138,7 +138,8 @@ Production runs these in order each cycle (see `sbirunner.sh`):
     and the Altera pool on Magi: settle earlier trips into `lassecash_arb_log`
     (intent against outcome, failed legs, front-run flags), then make at most one
     round trip from `sbi-tokens` (1% average slippage per leg, 0.001 HBD floor,
-    never below 100 HBD on Magi). Off unless `config.json` `lassecash_arb.enabled`;
+    never below 100 HBD on Magi). Off unless `config.json` `lassecash_arb.enabled`
+    or `magi_safety.enabled` (`lassecash_arb.enabled` gates only the trades); trading
     signs only with `lassecash_arb.broadcast`, which also needs `magi_safety.enabled`.
     Table: `sql/20261216_lassecash_arb.sql`. Each run starts with the Magi safety
     check (`hivesbi/magi_safety.py`, block `magi_safety`, risk check in

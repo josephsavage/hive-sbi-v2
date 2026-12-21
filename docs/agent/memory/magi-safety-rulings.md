@@ -1,6 +1,6 @@
 ---
 name: magi-safety-rulings
-description: when the Magi safety check stops trading, pulls pool liquidity or leaves Magi, and what the Claude risk check may decide; rulings of 2026-12-16 and 2026-12-18
+description: when the Magi safety check stops trading, pulls pool liquidity or leaves Magi, and what the Claude risk check may decide; rulings of 2026-12-16, 2026-12-18 and 2026-12-21
 type: project
 ---
 
@@ -18,6 +18,8 @@ On 2026-12-18, during the PR #143 review (question Q1), the lead developer ruled
 - **Contract upgrade** (a watched contract's code, or its queued update, changes; Magi holds a queued update for a 48-hour cooldown): trading resumes by itself 24 hours after the upgrade lands, so 72 hours without trading from a queued update. That gives the operator time to look for a vulnerability and either resume early (`--clear-stop`) or disable trading (`--disable-trading`). A later upgrade only moves the resume time later. The hold ends by itself only when every finding in it at stop or above is a contract upgrade. An owner change is not an upgrade.
 - **Consensus upgrade** (Magi applies it about an hour after it merges, and it triggers the withdrawal): trading stays disabled until an operator reactivates it.
 - A Claude verdict of `unchanged` or `decreased`, at any confidence, never lets a node release on a risk-list file resume trading. Such a release stops trading until an operator clears it. A release that touches no risk-list file (and no test or doc only) still pauses one cycle.
+
+On 2026-12-21, during the second PR #143 review (question Q2), the lead developer ruled that the job prints an `ALERT:` line every cycle while the level is stop or above (a held stop, a contract-upgrade hold, or an exit level; `level_alert`), and one for each live exit row that ends FAILED. The operator reads the journal, and `journalctl ... | grep ALERT` must show these states.
 
 **Why:** "flee to safety when risk profile is higher, but without paying too high a fee cost or crashing the pools/markets", and "we do want to be cost aware and have a high risk threshold before auto withdrawal".
 

@@ -7,11 +7,16 @@ Runs last in sbirunner.sh. Each run:
                    the account's HBD and LASSECASH balances show which legs
                    landed, the swaps others made on either pool show whether
                    someone traded ahead of us, and the row gets the actual
-                   amounts, failed_legs and an outcome flag. A PENDING trip
-                   (the broadcast raised an unclear error) is looked up in the
-                   account's Hive history once it has expired.
-   alert_stuck_trips - print an ALERT line for each PENDING trip older than
-                   STUCK_TRIP_AGE (6 hours).
+                   amounts, failed_legs and an outcome flag. With no verdict
+                   after CONFIRM_TIMEOUT, a trip that the balances show as
+                   landed is CONFIRMED only when the balance change matches
+                   the intent within tolerance; otherwise it is FAILED and
+                   flagged unexplained. A PENDING trip (the broadcast raised
+                   an unclear error) is looked up in the account's Hive
+                   history once it has expired.
+   alert_stuck_trips - print an ALERT line for each PENDING or BROADCAST trip
+                   older than STUCK_TRIP_AGE (6 hours). The alert reads the
+                   database alone, so a Magi outage cannot hide it.
 2. trade         - read both pools and the account, plan one round trip (see
                    hivesbi/lassecash_arb.py for the sizing rules), dry-run it on
                    Magi, and broadcast it as one Hive transaction (buy,
@@ -28,7 +33,8 @@ Runs last in sbirunner.sh. Each run:
                    and decides the cycle's level: none, pause, stop, or an
                    exit. Trading runs only at none. At an exit level the exits
                    phase pulls pool liquidity (and on a full exit sends HBD and
-                   HIVE home) before the trade phase is skipped.
+                   HIVE home) before the trade phase is skipped. At stop or
+                   above the job prints an ALERT line every cycle.
 
 A failed phase prints its error and the next phase still runs. A failed
 safety check never lets the trade phase run.
@@ -46,9 +52,11 @@ Operator commands (run by hand, then exit):
   --disable-trading  hold a stop that only --clear-stop lifts; a held
                      contract-upgrade stop then no longer ends by itself
 
-Config (config.json, block `lassecash_arb`): `enabled` turns the job on;
-`broadcast` lets it sign. With broadcast off the job records the trip it
-would make as a SHADOW row and signs nothing. Broadcast is refused unless
+Config: the job runs when `lassecash_arb.enabled` or `magi_safety.enabled` is
+on. `lassecash_arb.enabled` gates only the trade phase; `magi_safety.enabled`
+alone runs the safety check and the exits. In block `lassecash_arb`,
+`broadcast` lets the trade phase sign. With broadcast off the job records the
+trip it would make as a SHADOW row and signs nothing. Broadcast is refused unless
 `magi_safety.enabled` is on too. The safety check has its own blocks,
 `magi_safety` (with `act`, which lets exits sign) and `magi_risk_assessment`.
 
@@ -60,15 +68,20 @@ import argparse
 import dataclasses
 import json
 import time
-from datetime import datetime, timedelta, timezone
 
 from hivesbi.issuance_log import issue_trx_id, never_reached_chain
-from hivesbi.lassecash import CUSTOM_JSON_ID, utcnow
+from hivesbi.lassecash import (
+    CONFIRM_TIMEOUT,
+    CUSTOM_JSON_ID,
+    TX_EXPIRATION_S,
+    HistoryNotCovered,
+    find_in_history,
+    tx_expired,
+    utcnow,
+)
 from hivesbi.lassecash_arb import (
     ALTERA,
     BROADCAST,
-    BROADCAST_SEARCH_MARGIN,
-    CONFIRM_TIMEOUT,
     CONFIRMED,
     CORE,
     CORE_BUY_ACTION,
@@ -82,7 +95,7 @@ from hivesbi.lassecash_arb import (
     SANDWICH_WINDOW_BLOCKS,
     SHADOW,
     STUCK_TRIP_AGE,
-    TX_EXPIRATION_S,
+    UNEXPLAINED,
     ArbSettings,
     altera_pool_from_state,
     build_call_json,
@@ -94,6 +107,7 @@ from hivesbi.lassecash_arb import (
     haircut,
     insert_pause_row,
     insert_trip_row,
+    matches_intent,
     milli_to_hbd,
     other_swaps,
     parse_swap_ret,
@@ -111,31 +125,8 @@ from hivesbi.magi import MagiClient, MagiError
 
 LOG = "hsbi_lassecash_arb"
 
-# Hive produces a block every 3 seconds.
-BLOCK_INTERVAL_S = 3
-
 CORE_STATE_KEYS = ["amm_lc", "amm_hbd"]
 ALTERA_STATE_KEYS = ["r0", "r1", "fee", "a0n"]
-
-
-class HistoryNotCovered(Exception):
-    """The account history cannot prove yet that a trip's broadcast is absent."""
-
-
-def chain_time(value):
-    """Naive UTC datetime of a Hive time string or datetime, as the DATETIME columns hold it."""
-    if isinstance(value, str):
-        value = datetime.fromisoformat(value.rstrip("Z"))
-    if value.tzinfo is not None:
-        value = value.astimezone(timezone.utc).replace(tzinfo=None)
-    return value
-
-
-def last_irreversible_time(hv):
-    """Block time of the node's last irreversible block, as naive UTC."""
-    props = hv.get_dynamic_global_properties()
-    behind = props["head_block_number"] - props["last_irreversible_block_num"]
-    return chain_time(props["time"]) - timedelta(seconds=BLOCK_INTERVAL_S * behind)
 
 
 def is_trip_op(op, account, first_call):
@@ -167,41 +158,6 @@ def is_exit_op(op, account, op_id, body):
         except ValueError:
             return False
     return sent == body
-
-
-def expiration_margin(attempted):
-    """The time past which a transaction sent at `attempted` can no longer be included."""
-    return attempted + timedelta(seconds=TX_EXPIRATION_S) + BROADCAST_SEARCH_MARGIN
-
-
-def tx_expired(hv, attempted):
-    """True when the last irreversible block is past the expiration margin of `attempted`."""
-    return last_irreversible_time(hv) > expiration_margin(attempted)
-
-
-def find_in_history(hv, account, attempted, matches, account_history):
-    """Return the trx_id of the op that `matches`, or None when history proves it absent.
-
-    account_history(name) yields the account's custom_json ops, newest first.
-    None is returned only from a history that covers the transaction's whole
-    life, as in hsbi_lassecash_vote: the last irreversible block is past the
-    expiration, and the walk reached an op older than the search start.
-    Otherwise HistoryNotCovered is raised and the row stays as it is.
-    """
-    since = attempted - BROADCAST_SEARCH_MARGIN
-    expired = expiration_margin(attempted)
-    irreversible = last_irreversible_time(hv)
-    if irreversible <= expired:
-        raise HistoryNotCovered(
-            f"last irreversible block {irreversible:%Y-%m-%d %H:%M:%S} is not past "
-            f"the expiration margin {expired:%Y-%m-%d %H:%M:%S}"
-        )
-    for op in account_history(account):
-        if chain_time(op["timestamp"]) < since:
-            return None
-        if matches(op):
-            return op["trx_id"]
-    raise HistoryNotCovered(f"account history ends after {since:%Y-%m-%d %H:%M:%S}")
 
 
 def find_broadcast(hv, settings, row, account_history):
@@ -268,12 +224,22 @@ def _settle_broadcast(row, magi, settings, now):
     after = read_balances(magi, settings)
     intent = _intent(row)
     legs, actual = classify_legs(intent, json.loads(row["balances_before"]), after)
+    unproven = False
     if verdict["status"] == FAILED and legs == LEGS_NONE:
         # Magi's verdict decides the status. The balances rose from another
         # source, such as a curation claim or an exit's pool proceeds.
         legs = LEGS_BOTH
         actual = {"hbd_in": 0, "lc_mid": 0, "hbd_out": 0, "profit": 0}
         notes.append("Magi FAILED but balances rose; inflow from another source")
+    elif verdict["status"] is None and legs == LEGS_NONE and not matches_intent(intent, actual):
+        # Ruling of 2026-12-21: with no verdict, only a balance change that
+        # matches the intent within tolerance confirms the trip. A rise from
+        # another source must not read as a landed trip.
+        legs = LEGS_BOTH
+        actual = {"hbd_in": 0, "lc_mid": 0, "hbd_out": 0, "profit": 0}
+        unproven = True
+        notes.append("balance change does not match the intent within tolerance; "
+                     "recorded as FAILED")
 
     trx_block = verdict["height"]
     swaps = []
@@ -286,6 +252,8 @@ def _settle_broadcast(row, magi, settings, now):
             notes.append(f"swap listing failed: {exc}")
     flag, flag_note = flag_outcome(row["direction"], intent, actual, legs,
                                    verdict["errors"], swaps, trx_block)
+    if unproven:
+        flag, flag_note = UNEXPLAINED, ""
     if flag_note:
         notes.append(flag_note)
     if verdict["errors"]:
@@ -350,13 +318,17 @@ def settle_trips(db2, magi, settings, find, now=None):
 
 
 def alert_stuck_trips(db2, now=None):
-    """Print an ALERT line for each PENDING trip older than STUCK_TRIP_AGE. Returns the count."""
+    """Print an ALERT line for each PENDING or BROADCAST trip older than STUCK_TRIP_AGE.
+
+    Reads the database alone, so a Magi outage that keeps a BROADCAST trip
+    from settling cannot hide the alert. Returns the count.
+    """
     now = now or utcnow()
     with db2.engine.begin() as conn:
-        rows = trip_rows_with_status(conn, (PENDING,))
+        rows = trip_rows_with_status(conn, (PENDING, BROADCAST))
     stuck = [r for r in rows if now - (r["broadcast_at"] or r["updated_at"]) >= STUCK_TRIP_AGE]
     for row in stuck:
-        print(f"ALERT: stuck PENDING LASSECASH arbitrage trip id={row['id']} "
+        print(f"ALERT: stuck {row['status']} LASSECASH arbitrage trip id={row['id']} "
               f"broadcast_at={row['broadcast_at']} error={row['error_message']}")
     return len(stuck)
 
@@ -604,9 +576,9 @@ def run(argv=None):
                                              risk_check=risk_check)
         print(f"{LOG}: safety level {decision.name}"
               + "".join(f"\n{LOG}:   {r}" for r in decision.reasons[-10:]))
-        if decision.auto_resume:
-            print(f"{LOG}: contract-upgrade hold: trading resumes at {decision.resume_at} UTC "
-                  f"unless an operator runs --disable-trading (or --clear-stop to resume now)")
+        alert = magi_safety.level_alert(decision)
+        if alert:
+            print(alert)
 
     def exits():
         magi_safety.settle_exits(db2, magi, utcnow(), find=find_exit, expired=expired)

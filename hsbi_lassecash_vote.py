@@ -34,19 +34,17 @@ LIVE: with broadcast on, this job signs custom_json with the voter's posting key
 
 import argparse
 import time
-from datetime import timedelta, timezone
+from datetime import timedelta
 
 from nectar.account import Account
 from nectar.comment import Comment
-from nectar.utils import parse_time, resolve_authorperm
+from nectar.utils import resolve_authorperm
 
 from hivesbi.issuance_log import issue_trx_id, never_reached_chain
 from hivesbi.lassecash import (
     BASELINE,
-    BLOCK_INTERVAL_S,
     BLOCKS_PER_DAY,
     BROADCAST,
-    BROADCAST_SEARCH_MARGIN,
     CANDIDATE_DAYS,
     CONFIRM_TIMEOUT,
     CUSTOM_JSON_ID,
@@ -63,6 +61,7 @@ from hivesbi.lassecash import (
     SUCCESS,
     TX_EXPIRATION_S,
     VOTE_ACTION,
+    HistoryNotCovered,
     LassecashSettings,
     apply_cap,
     baseline_vote_time,
@@ -72,6 +71,7 @@ from hivesbi.lassecash import (
     compute_weight,
     eligible_stakers,
     expire_candidates,
+    find_in_history,
     has_lassecash_tag,
     in_flight_count,
     insert_vote_row,
@@ -107,61 +107,22 @@ def load_comment(authorperm, hv):
     return None
 
 
-class HistoryNotCovered(Exception):
-    """The voter's account history cannot prove yet that a vote call is absent."""
-
-
-def chain_time(value):
-    """Naive UTC datetime of a Hive time string, as the DATETIME columns hold it."""
-    if isinstance(value, str):
-        value = parse_time(value)
-    if value.tzinfo is not None:
-        value = value.astimezone(timezone.utc).replace(tzinfo=None)
-    return value
-
-
-def last_irreversible_time(hv):
-    """Block time of the node's last irreversible block, as naive UTC.
-
-    The dynamic global properties hold the head block time only, so the time
-    is the head time less one block interval per block between the two.
-    """
-    props = hv.get_dynamic_global_properties()
-    behind = props["head_block_number"] - props["last_irreversible_block_num"]
-    return chain_time(props["time"]) - timedelta(seconds=BLOCK_INTERVAL_S * behind)
-
-
 def find_broadcast(hv, settings, row):
     """Return the trx_id of the voter's vote call on the row's post, or None.
 
     Searches the voter's Hive account history back to the row's broadcast
-    attempt. None proves that the broadcast never reached the chain, so the
-    search returns None only from a history that covers the transaction's
-    whole life:
-
-    - the node's last irreversible block is past the transaction's expiration;
-    - the walk reaches an operation older than the search start.
-
-    Otherwise it raises HistoryNotCovered and the row stays PENDING. A node can
-    answer a lagging history, or an empty one that nectar walks as an account
-    without operations.
+    attempt. None proves that the broadcast never reached the chain; see
+    hivesbi.lassecash.find_in_history for when the history can prove that.
     """
-    attempted = row["broadcast_at"] or row["updated_at"]
-    since = attempted - BROADCAST_SEARCH_MARGIN
-    expired = attempted + timedelta(seconds=TX_EXPIRATION_S) + BROADCAST_SEARCH_MARGIN
-    irreversible = last_irreversible_time(hv)
-    if irreversible <= expired:
-        raise HistoryNotCovered(
-            f"last irreversible block {irreversible:%Y-%m-%d %H:%M:%S} is not past "
-            f"the expiration margin {expired:%Y-%m-%d %H:%M:%S}"
-        )
-    account = Account(settings.voter, blockchain_instance=hv)
-    for op in account.history_reverse(only_ops=["custom_json"]):
-        if chain_time(op["timestamp"]) < since:
-            return None
-        if is_vote_op(op, settings.contract_id, settings.voter, row["author"], row["permlink"]):
-            return op["trx_id"]
-    raise HistoryNotCovered(f"account history ends after {since:%Y-%m-%d %H:%M:%S}")
+    def account_history(name):
+        return Account(name, blockchain_instance=hv).history_reverse(only_ops=["custom_json"])
+
+    return find_in_history(
+        hv, settings.voter, row["broadcast_at"] or row["updated_at"],
+        lambda op: is_vote_op(op, settings.contract_id, settings.voter,
+                              row["author"], row["permlink"]),
+        account_history,
+    )
 
 
 def _settle_row(row, state, magi, find, now):

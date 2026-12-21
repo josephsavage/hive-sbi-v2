@@ -232,6 +232,75 @@ def is_vote_op(op, contract_id, voter, author, permlink):
     )
 
 
+# --- Hive account history -------------------------------------------------------
+# Shared by hsbi_lassecash_vote.py and hsbi_lassecash_arb.py. Both settle a
+# write-ahead row from the account's Hive history, and both must decide on the
+# same grounds whether the history proves a broadcast absent.
+class HistoryNotCovered(Exception):
+    """The account history cannot prove yet that a broadcast is absent."""
+
+
+def chain_time(value):
+    """Naive UTC datetime of a Hive time string or datetime, as the DATETIME columns hold it."""
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value.rstrip("Z"))
+    if value.tzinfo is not None:
+        value = value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
+
+
+def last_irreversible_time(hv):
+    """Block time of the node's last irreversible block, as naive UTC.
+
+    The dynamic global properties hold the head block time only, so the time
+    is the head time less one block interval per block between the two.
+    """
+    props = hv.get_dynamic_global_properties()
+    behind = props["head_block_number"] - props["last_irreversible_block_num"]
+    return chain_time(props["time"]) - timedelta(seconds=BLOCK_INTERVAL_S * behind)
+
+
+def expiration_margin(attempted):
+    """The time past which a transaction sent at `attempted` can no longer be included."""
+    return attempted + timedelta(seconds=TX_EXPIRATION_S) + BROADCAST_SEARCH_MARGIN
+
+
+def tx_expired(hv, attempted):
+    """True when the last irreversible block is past the expiration margin of `attempted`."""
+    return last_irreversible_time(hv) > expiration_margin(attempted)
+
+
+def find_in_history(hv, account, attempted, matches, account_history):
+    """Return the trx_id of the op that `matches`, or None when history proves it absent.
+
+    account_history(name) yields the account's custom_json ops, newest first;
+    it is called only once the expiration check passes. None proves that the
+    broadcast never reached the chain, so it comes only from a history that
+    covers the transaction's whole life:
+
+    - the node's last irreversible block is past the transaction's expiration;
+    - the walk reaches an operation older than the search start.
+
+    Otherwise it raises HistoryNotCovered and the row stays as it is. A node
+    can answer a lagging history, or an empty one that nectar walks as an
+    account without operations.
+    """
+    since = attempted - BROADCAST_SEARCH_MARGIN
+    expired = expiration_margin(attempted)
+    irreversible = last_irreversible_time(hv)
+    if irreversible <= expired:
+        raise HistoryNotCovered(
+            f"last irreversible block {irreversible:%Y-%m-%d %H:%M:%S} is not past "
+            f"the expiration margin {expired:%Y-%m-%d %H:%M:%S}"
+        )
+    for op in account_history(account):
+        if chain_time(op["timestamp"]) < since:
+            return None
+        if matches(op):
+            return op["trx_id"]
+    raise HistoryNotCovered(f"account history ends after {since:%Y-%m-%d %H:%M:%S}")
+
+
 # --- vote weight, cap and RC --------------------------------------------------
 def weight_budget(window):
     """Weight-percent one meter regenerates in LOOKBACK_DAYS: 4,285 viral, 1,000 deep."""

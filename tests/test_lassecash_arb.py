@@ -871,6 +871,36 @@ class SettleTests(unittest.TestCase):
         self.assertEqual(row["status"], arb.CONFIRMED)
         self.assertIn("no Magi verdict", row["fail_reason"])
 
+    def test_no_verdict_and_a_balance_change_off_the_intent_is_failed(self):
+        # Ruling of 2026-12-21 (PR #143 review, Q1): with no Magi verdict, a
+        # rise from another source must not read as a landed trip.
+        magi = FakeMagi()
+        magi.verdict = {"status": None, "height": None, "errors": []}
+        magi.after = after(0, 3 * 10**8)  # 3 LASSECASH from a curation claim
+        row = self.settle(magi, [trip_row(age=timedelta(minutes=31))])
+        self.assertEqual((row["status"], row["failed_legs"], row["outcome_flag"]),
+                         (arb.FAILED, arb.LEGS_BOTH, arb.UNEXPLAINED))
+        self.assertEqual((row["actual_lc_mid"], row["actual_profit"]), (0, 0))
+        self.assertIn("settled from balances", row["fail_reason"])
+        self.assertIn("does not match the intent within tolerance", row["fail_reason"])
+        self.assertEqual(json.loads(row["balances_after"]), after(0, 3 * 10**8))
+
+    def test_no_verdict_and_a_balance_change_off_the_intent_is_never_a_front_run(self):
+        magi = FakeMagi()
+        magi.verdict = {"status": None, "height": None, "errors": []}
+        magi.after = after(20, 1_000_000)  # landed with less out, or another inflow
+        magi.swaps = [swap_call("x", "swap_hbd_lassecash", "100000000|1", 99)]
+        row = self.settle(magi, [trip_row(age=timedelta(minutes=31))])
+        self.assertEqual((row["status"], row["outcome_flag"]), (arb.FAILED, arb.UNEXPLAINED))
+
+    def test_no_verdict_and_a_balance_change_within_one_unit_confirms(self):
+        magi = FakeMagi()
+        magi.verdict = {"status": None, "height": None, "errors": []}
+        magi.after = after(51, 2_000_001)
+        row = self.settle(magi, [trip_row(age=timedelta(minutes=31))])
+        self.assertEqual((row["status"], row["failed_legs"], row["outcome_flag"]),
+                         (arb.CONFIRMED, arb.LEGS_NONE, arb.MATCHED))
+
     def test_pending_trip_is_found_or_proven_absent(self):
         young = self.settle(FakeMagi(), [trip_row(arb.PENDING, trx_id=None)], Mock(return_value="t9"))
         self.assertEqual(young["status"], arb.PENDING)
@@ -892,6 +922,29 @@ class SettleTests(unittest.TestCase):
         with store.patched(), contextlib.redirect_stdout(out):
             self.assertEqual(job.alert_stuck_trips(FakeDB(), now=NOW), 1)
         self.assertIn("ALERT: stuck PENDING LASSECASH arbitrage trip id=1", out.getvalue())
+
+    def test_stuck_broadcast_trip_alerts(self):
+        store = TripStore(rows=[trip_row(arb.BROADCAST, age=timedelta(hours=7))])
+        out = io.StringIO()
+        with store.patched(), contextlib.redirect_stdout(out):
+            self.assertEqual(job.alert_stuck_trips(FakeDB(), now=NOW), 1)
+        self.assertIn("ALERT: stuck BROADCAST LASSECASH arbitrage trip id=1", out.getvalue())
+        young = TripStore(rows=[trip_row(arb.BROADCAST, age=timedelta(hours=1))])
+        out = io.StringIO()
+        with young.patched(), contextlib.redirect_stdout(out):
+            self.assertEqual(job.alert_stuck_trips(FakeDB(), now=NOW), 0)
+        self.assertNotIn("ALERT", out.getvalue())
+
+    def test_a_broadcast_trip_that_cannot_settle_still_alerts(self):
+        magi = FakeMagi()
+        magi.transaction_status = Mock(side_effect=MagiError("node unreachable"))
+        store = TripStore(rows=[trip_row(arb.BROADCAST, age=timedelta(hours=7))])
+        out = io.StringIO()
+        with store.patched(), contextlib.redirect_stdout(out):
+            job.settle_trips(FakeDB(), magi, settings(), Mock(return_value=None), now=NOW)
+            self.assertEqual(job.alert_stuck_trips(FakeDB(), now=NOW), 1)
+        self.assertEqual(store.rows[1]["status"], arb.BROADCAST)
+        self.assertIn("ALERT: stuck BROADCAST LASSECASH arbitrage trip id=1", out.getvalue())
 
 
 class FindBroadcastTests(unittest.TestCase):
@@ -993,7 +1046,7 @@ class RunTests(unittest.TestCase):
         rt["storages"]["keys"].get.assert_not_called()
         kwargs = mocks["make_hive"].call_args.kwargs
         self.assertEqual((kwargs["keys"], kwargs["nobroadcast"], kwargs["expiration"]),
-                         ([], True, arb.TX_EXPIRATION_S))
+                         ([], True, job.TX_EXPIRATION_S))
         for name in ("settle_trips", "alert_stuck_trips", "trade"):
             mocks[name].assert_called_once()
 

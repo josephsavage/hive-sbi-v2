@@ -260,6 +260,24 @@ class LevelTests(unittest.TestCase):
         self.assertEqual(ms.most_serious([earlier], held).resume_at, "2026-12-20T00:00:00")
         self.assertEqual(ms.most_serious([later], held).resume_at, "2026-12-21T00:00:00")
 
+    def test_level_alert_prints_only_at_stop_or_above(self):
+        self.assertIsNone(ms.level_alert(ms.most_serious([])))
+        self.assertIsNone(ms.level_alert(ms.most_serious([ms.Finding(ms.PAUSE, "p", "x")])))
+        line = ms.level_alert(ms.most_serious([ms.Finding(ms.STOP, "owner changed", "vsc.dao")]))
+        self.assertTrue(line.startswith("ALERT: Magi safety level stop (held until an operator "
+                                        "runs --clear-stop): stop: owner changed: vsc.dao"))
+
+    def test_level_alert_names_the_resume_time_of_a_contract_upgrade_hold(self):
+        d = ms.most_serious([ms.Finding(ms.STOP, "upgrade", "core", resume_at="2026-12-19T22:00:00")])
+        line = ms.level_alert(d)
+        self.assertIn("contract-upgrade hold, trading resumes at 2026-12-19T22:00:00 UTC", line)
+        self.assertIn("--disable-trading", line)
+
+    def test_level_alert_covers_exit_levels(self):
+        d = ms.most_serious([ms.Finding(ms.FULL_EXIT, "consensus changed", "line v2")])
+        self.assertTrue(ms.level_alert(d).startswith("ALERT: Magi safety level "
+                                                     f"{ms.LEVEL_NAMES[ms.FULL_EXIT]} "))
+
     def test_only_adds_refuses_a_lower_level(self):
         self.assertEqual(ms.only_adds(ms.STOP, ms.EXIT_POOL), ms.EXIT_POOL)
         with self.assertRaises(AssertionError):
@@ -1018,6 +1036,48 @@ class RunExitTests(unittest.TestCase):
         self.assertEqual((self.store.exits[1]["step"], self.store.exits[1]["status"]),
                          (ms.STEP_REMOVE, ms.SKIPPED))
 
+    def test_full_exit_with_a_raising_dry_run_withdraws_in_the_same_cycle(self):
+        self.magi.simulate_calls = Mock(side_effect=MagiError("simulateContractCalls returned no result"))
+        self.run_exits(decision(ms.FULL_EXIT), act=True, balances={"hbd": 9_000, "hive": 2_500})
+        self.assertEqual([op for op, _ in self.sent], ["vsc.withdraw", "vsc.withdraw"])
+        row = self.store.exits[1]
+        self.assertEqual((row["step"], row["status"]), (ms.STEP_REMOVE, ms.SKIPPED))
+        self.assertIn("dry run failed: simulateContractCalls returned no result", row["reason"])
+
+    def test_full_exit_with_an_unreadable_bridged_balance_withdraws_the_rest(self):
+        def token_balance(token_id, account):
+            if token_id == "tok-btc":
+                raise MagiError("balanceOf timed out")
+            return 0
+        self.magi.token_balance = token_balance
+        d = decision(ms.FULL_EXIT, paid=True)
+        d.positions = {POOL: position(lp=0)}
+        d.previous_positions, d.balances = {}, {"hbd": 9_000, "hive": 2_500}
+        settings = safety(act=True, bridged=(("btc", "tok-btc", "bc1", None),))
+        out = io.StringIO()
+        with self.store.patched(), contextlib.redirect_stdout(out):
+            ms.run_exits(FakeDB(), self.magi, settings, d, self.broadcast, NOW)
+        self.assertEqual([op for op, _ in self.sent], ["vsc.withdraw", "vsc.withdraw"])
+        self.assertIn("ALERT: Magi exit: btc balance unreadable: balanceOf timed out", out.getvalue())
+
+    def test_an_exit_that_settles_failed_alerts(self):
+        self.run_exits(decision(ms.EXIT_POOL), act=True)
+        self.magi.verdicts["t1"] = (ms.FAILED, "pool paused")
+        out = self.settle(NOW + timedelta(minutes=5))
+        self.assertEqual(self.store.exits[1]["status"], ms.FAILED)
+        self.assertIn("ALERT: FAILED Magi exit id=1 step=", out)
+        self.assertIn(": pool paused", out)
+
+    def test_an_exit_broadcast_that_never_reached_the_chain_alerts(self):
+        self.fail_with = "HSBI_NEVER_BROADCAST: offline"
+        d = decision(ms.EXIT_POOL)
+        d.positions, d.previous_positions, d.balances = {POOL: position()}, {}, {}
+        out = io.StringIO()
+        with self.store.patched(), contextlib.redirect_stdout(out):
+            ms.run_exits(FakeDB(), self.magi, safety(act=True), d, self.broadcast, NOW)
+        self.assertEqual(self.store.exits[1]["status"], ms.FAILED)
+        self.assertIn("ALERT: FAILED Magi exit id=1", out.getvalue())
+
     def test_broadcast_exit_with_no_verdict_fails_after_expiry_and_is_sent_again(self):
         self.run_exits(decision(ms.EXIT_POOL), act=True)
         self.settle(NOW + timedelta(minutes=20), expired=Mock(return_value=True))
@@ -1026,9 +1086,10 @@ class RunExitTests(unittest.TestCase):
         self.settle(NOW + timedelta(minutes=40), expired=not_yet)
         self.assertEqual(self.store.exits[1]["status"], ms.BROADCAST)  # not expired yet
         not_yet.assert_called_once_with(NOW)
-        self.settle(NOW + timedelta(minutes=40), expired=Mock(return_value=True))
+        out = self.settle(NOW + timedelta(minutes=40), expired=Mock(return_value=True))
         self.assertEqual((self.store.exits[1]["status"], self.store.exits[1]["error_message"]),
                          (ms.FAILED, ms.NO_VERDICT))
+        self.assertIn(f"ALERT: FAILED Magi exit id=1 step={ms.STEP_REMOVE}", out)
         self.run_exits(decision(ms.EXIT_POOL), act=True, now=NOW + timedelta(minutes=45))
         self.assertEqual(len(self.sent), 2)
 
@@ -1062,7 +1123,8 @@ class RunExitTests(unittest.TestCase):
         find.assert_not_called()  # inside CONFIRM_TIMEOUT
         out = self.settle(NOW + timedelta(hours=7), find=find)
         self.assertEqual(self.store.exits[1]["status"], ms.FAILED)
-        self.assertNotIn("ALERT", out)
+        self.assertNotIn("ALERT: stuck", out)  # it settled, so the stuck-row alert stays quiet
+        self.assertIn("ALERT: FAILED Magi exit id=1", out)
         self.fail_with = None
         self.run_exits(decision(ms.EXIT_POOL), act=True, now=NOW + timedelta(hours=7))
         self.assertEqual(self.store.exits[2]["status"], ms.BROADCAST)
@@ -1137,7 +1199,8 @@ class RunnerTests(unittest.TestCase):
                                 ("disable_trading", {"level": ms.STOP, "manual": True})):
                 mocks[name] = stack.enter_context(patch.object(ms, name, return_value=value))
             rt["db2"].engine.begin.return_value = contextlib.nullcontext(object())
-            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            self.out = io.StringIO()
+            stack.enter_context(contextlib.redirect_stdout(self.out))
             job.run(argv)
         return mocks, hv
 
@@ -1148,6 +1211,13 @@ class RunnerTests(unittest.TestCase):
         mocks["guarded_check"].assert_called_once()
         mocks["trade"].assert_called_once()
         mocks["run_exits"].assert_not_called()
+
+    def test_a_held_stop_prints_an_alert_every_cycle(self):
+        for _ in range(2):
+            self.run_job(self.on, level=ms.STOP)
+            self.assertIn("ALERT: Magi safety level stop", self.out.getvalue())
+        self.run_job(self.on, level=ms.PAUSE)
+        self.assertNotIn("ALERT", self.out.getvalue())
 
     def test_stop_skips_the_trade(self):
         mocks, _ = self.run_job(self.on, level=ms.STOP)

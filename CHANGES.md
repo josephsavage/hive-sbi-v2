@@ -17,7 +17,10 @@ little each cycle.
    actual amounts, `failed_legs` and an `outcome_flag` (`matched`, `front_run`,
    `sandwich`, `moved_in_favour`, `refused_min_out`, `unexplained`). A PENDING
    trip is looked up in the account's Hive history after it expires, as the
-   companion vote does, and a stuck one prints `ALERT:` after 6 hours.
+   companion vote does. A PENDING or BROADCAST trip still unsettled after 6
+   hours prints `ALERT: stuck ... LASSECASH arbitrage trip`. The alert reads
+   the database alone, so a Magi outage that keeps a BROADCAST trip from
+   settling cannot hide it.
 2. Reads both pools and plans one round trip: buy LASSECASH where it is cheaper,
    sell it where it is dearer. Each leg is capped at 1% average slippage, the
    size is the smaller cap or the most profitable size if that is smaller, and
@@ -39,6 +42,14 @@ When Magi reports a trip `FAILED`, the row is `FAILED` with `failed_legs =
 another source, such as a curation claim or an exit's pool proceeds, and the
 row notes it.
 
+When Magi gives no verdict 30 minutes after the broadcast (always for a row
+with no `trx_id`), the balances settle the trip (ruling of 2026-12-21). A
+balance change that shows both legs landed confirms the trip only when the HBD
+out and the LASSECASH mid match the intent within the outcome tolerance (1
+milli-HBD, 1 LASSECASH base unit). Any other such change makes the row `FAILED`
+with `failed_legs = 'both'`, zero actual amounts and the `unexplained` flag,
+never a front-run flag. `balances_after` keeps the balances read.
+
 The job runs only from `sbirunner.sh`, one instance at a time (ruling of
 2026-12-18). Its write-aheads take no lock, so a second instance run by hand
 could send two trips on one quote.
@@ -53,6 +64,26 @@ docker init schema, and `sql/20261216_lassecash_arb.sql` for production.
 `hivesbi/magi.py` gains the reads the job needs: `get_state(..., encoding="hex")`
 for the Altera pool's raw reserves, `simulate_calls` (several calls in one dry
 run), `account_hbd`, `token_balance`, `transaction_status` and `contract_calls`.
+
+### Shared helpers (PR #143 review F4, approved 2026-12-21)
+
+The vote job and the arbitrage job share one implementation of each helper:
+
+- `hivesbi/lassecash.py` holds `HistoryNotCovered`, `chain_time`,
+  `last_irreversible_time`, `expiration_margin`, `tx_expired` and
+  `find_in_history`. Both jobs' `find_broadcast` call `find_in_history`, so
+  both decide on the same grounds whether the Hive history proves a broadcast
+  absent. `chain_time` no longer calls nectar's `parse_time`; it reads the
+  same Hive time strings with `datetime.fromisoformat`.
+- The arbitrage takes `TX_EXPIRATION_S`, `CONFIRM_TIMEOUT` and
+  `BROADCAST_SEARCH_MARGIN` from `hivesbi/lassecash.py`. It keeps its own
+  `STUCK_TRIP_AGE`.
+- In `MagiClient`, `simulate_call` calls `simulate_calls`,
+  `transaction_verdict` calls `transaction_status`, `contract_vote_calls`
+  calls `contract_calls`, and `account_hbd` calls `account_balances`. Two
+  results change for the vote job: `transaction_verdict` joins the refusal text
+  of every failed call with `; ` (it read only the first), and
+  `contract_vote_calls` drops a vote that a page shift lists twice.
 
 ### Not yet known
 
@@ -110,7 +141,7 @@ clears it; on any other file it pauses one cycle. Reviews are kept in
   itself 24 hours after the upgrade lands. Magi holds a queued update for a
   48-hour cooldown, so a queued update means 72 hours without trading. A later
   upgrade only moves the end later. The upgrade becomes the accepted baseline
-  at once. The job prints the resume time each run.
+  at once. The job prints the resume time each run, in its `ALERT:` line.
 - The operator can resume early (`--clear-stop`) or disable trading until
   `--clear-stop` (`--disable-trading`, which also works when nothing is held).
 - Every other hold stays until an operator clears it: a consensus change and
@@ -124,22 +155,37 @@ Pool liquidity comes out first (`remove_liquidity` for the account's whole LP,
 dry-run first, skipped for a cycle if the pool's price moved more than 5% since
 the last cycle, because the call takes no minimum out). On a full exit, once no
 pool removal goes out in the cycle, HBD (keeping 1 HBD for RC) and HIVE go back
-to Hive with `vsc.withdraw`. A removal that its dry run refuses, or that the
-price guard skips, does not hold the withdrawals back.
+to Hive with `vsc.withdraw`. A removal that its dry run refuses, or whose dry
+run fails, or that the price guard skips, does not hold the withdrawals back.
+A bridged asset whose balance cannot be read prints `ALERT: Magi exit: ...
+balance unreadable` and is left out of the cycle; the other steps go out.
 
 Exit rows settle like trips. A BROADCAST row settles from Magi's verdict. With
 no verdict 30 minutes after the send, and once the transaction has expired, it
 becomes `FAILED` (`no Magi verdict`), and the next cycle plans the step again
 from fresh positions and balances. A PENDING row, or a BROADCAST row with no
 `trx_id`, is looked up in the account's Hive history. A row still unsettled
-after 6 hours prints `ALERT: stuck ... Magi exit`. A SHADOW row from a run with
+after 6 hours prints `ALERT: stuck ... Magi exit`. A live exit row that ends
+`FAILED` prints `ALERT: FAILED Magi exit`, whether Magi refused it, it ended
+with no verdict, or its broadcast never reached the chain. A SHADOW row from a run with
 `act` off no longer holds back the live step once `act` is on. BTC, ETH and USDC leave only when worth over 100 HBD (from
 their HBD pools) and under a 5% fee, and only after a full-exit finding that
 allows a paid exit; their bridge-out call was not verified, so that step only
 prints an ALERT. LASSECASH stays on Magi.
 
+### Alerts while a level holds (ruling of 2026-12-21)
+
+At stop or above the job prints one `ALERT: Magi safety level <level> (...)`
+line every cycle, with the latest reason. The parenthesis says how the level
+ends: `held until an operator runs --clear-stop`, or for a contract-upgrade
+hold the resume time and the `--disable-trading` and `--clear-stop` commands.
+A pause prints no `ALERT:` line. `journalctl ... | grep ALERT` shows every held
+stop and exit level.
+
 ### Switches, schema and operation
 
+- The job runs when `lassecash_arb.enabled` or `magi_safety.enabled` is on;
+  `lassecash_arb.enabled` gates only the trade phase.
 - `magi_safety.enabled` runs the check; `magi_safety.act` lets exits sign;
   `magi_risk_assessment.enabled` turns on the Claude check. All off in
   `config.example.json`. `lassecash_arb.broadcast` is now refused unless

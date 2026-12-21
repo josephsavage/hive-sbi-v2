@@ -93,11 +93,10 @@ BUY_MIN_OUT_HAIRCUT_BPS = 10
 SWAP_RC_LIMIT = 4_000
 ALLOWANCE_RC_LIMIT = 1_500
 
-# Settlement timing, as for the companion vote.
-TX_EXPIRATION_S = 300
-CONFIRM_TIMEOUT = timedelta(minutes=30)
+# Settlement timing: the arbitrage settles on the companion vote's clock, so
+# TX_EXPIRATION_S, CONFIRM_TIMEOUT and BROADCAST_SEARCH_MARGIN live in
+# hivesbi.lassecash only. A trip older than this prints an ALERT line.
 STUCK_TRIP_AGE = timedelta(hours=6)
-BROADCAST_SEARCH_MARGIN = timedelta(minutes=10)
 
 # Swaps on either pool up to this many Hive blocks after ours are listed, so a
 # front-runner's trade back (a sandwich) is seen.
@@ -631,6 +630,12 @@ def _against_us(swap, direction):
             or (swap["pool"] == sell_pool and swap["side"] == "sell"))
 
 
+def matches_intent(intent, actual):
+    """True when the landed HBD out and LASSECASH mid are within tolerance of the intent."""
+    return (abs(actual["hbd_out"] - intent["hbd_out"]) <= HBD_TOLERANCE_MILLI
+            and abs(actual["lc_mid"] - intent["lc_mid"]) <= LC_TOLERANCE_UNITS)
+
+
 def flag_outcome(direction, intent, actual, failed_legs, errors, swaps, trx_block):
     """Return (flag, note) for one settled trip. note says "likely" for a same-block swap.
 
@@ -661,9 +666,8 @@ def flag_outcome(direction, intent, actual, failed_legs, errors, swaps, trx_bloc
             return REFUSED_MIN_OUT, ""
         return UNEXPLAINED, ""
 
-    hbd_gap = actual["hbd_out"] - intent["hbd_out"]
     lc_gap = actual["lc_mid"] - intent["lc_mid"]
-    if abs(hbd_gap) <= HBD_TOLERANCE_MILLI and abs(lc_gap) <= LC_TOLERANCE_UNITS:
+    if matches_intent(intent, actual):
         return MATCHED, ""
     worse = actual["profit"] < intent["profit"] - HBD_TOLERANCE_MILLI or lc_gap < -LC_TOLERANCE_UNITS
     if worse:
