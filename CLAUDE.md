@@ -172,6 +172,10 @@ proven otherwise. Token issuance goes through `hivesbi/issue.py` (`TokenIssuer`,
 `HSBIDAO` symbol, `hivesbi` issuer account) and is logged to `token_issuance_log`
 for on-chain/off-chain reconciliation.
 
+Before you write or change code that signs or broadcasts, moves funds or
+shares, or runs in `sbirunner.sh`, read
+[docs/agent/money-safety.md](docs/agent/money-safety.md).
+
 ## History & memo parsing
 
 `hivesbi/parse_hist_op.py` (`ParseAccountHist`) walks an account's operation
@@ -208,6 +212,10 @@ when touching it, add cases to `tests/test_memo.py`.
 indexes both. Read the index before you work in an area it names. Record a new
 project fact there, not in a private memory directory, so every contributor and
 agent reads the same facts.
+
+Every `.md` file an agent creates opens with YAML front matter naming
+`generated_by` (the model id), `effort` (the reasoning effort setting, or
+`unknown`) and `date`. A memory file adds these to its existing fields.
 
 ## Reference
 
