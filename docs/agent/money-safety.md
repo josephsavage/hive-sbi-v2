@@ -15,23 +15,39 @@ paid in HIVE, HBD or HSBIDAO and usually cannot be undone, so the bar is higher
 than for ordinary code. Where a memory file already records a ruling, the
 ruling wins; this file links to it.
 
+This file states the target for every live job. Some jobs do not meet it yet.
+For example, HSBIDAO issuance holds a PENDING row with no proof of its fate
+for an operator (the comment headed THE REMIT in `hsbi_token_snapshot.py`). A separate
+spec brings the existing jobs into line with this file.
+
 ## 1. Broadcasting: at most once, provably
 
 - **Write the row before you sign.** A live job inserts a PENDING write-ahead
-  row, then broadcasts, then settles the row. This is how `token_issuance_log`
-  and the L-cash vote job work today. Never add a broadcast that has no row
-  first. See [token-issuance-design-invariants](memory/token-issuance-design-invariants.md).
-- **Key each row on the intent, not the attempt.** The same logical send must
-  map to the same row on every retry. Store the txid on the row once it is
-  known, and match chain to database by txid wherever you have one.
+  row, then broadcasts, then settles the row. This is how `token_issuance_log`,
+  the L-cash vote job (`lassecash_votes`) and the arbitrage job (trip rows in
+  `lassecash_arb_log`, exit rows in `magi_exit_log`) work today. Never add a
+  broadcast that has no row first. See
+  [token-issuance-design-invariants](memory/token-issuance-design-invariants.md).
+- **One row per broadcast attempt.** Each attempt to broadcast a transaction
+  inserts a new row. A retry never reuses an earlier row. No new attempt
+  starts while a PENDING row for the same intent exists. Store the txid on the
+  row once it is known. See
+  [write-ahead-attempt-rows-and-settlement](memory/write-ahead-attempt-rows-and-settlement.md).
 - **One ledger row per txid.** Never insert a row from chain data to fill a
   gap; that is how PR #138 created duplicates.
-- **Classify errors by whether anything was signed.** Only an error that
-  provably happened before the broadcast may fail a row and retry. Anything
-  else stays PENDING and alerts. See
+- **Settle every PENDING row.** Make a reasonable effort to find each PENDING
+  row in chain history, and settle a found row from the outcome the chain
+  records. A transaction that never broadcast, or that the nodes rejected,
+  never appears in chain history, so no search settles its row. When a later
+  row from the same account settles and an earlier row is still unsettled,
+  mark the earlier row FAILED once its transaction has passed its expiration
+  time. Never leave such a row PENDING: a PENDING row blocks every later
+  attempt for its intent. See
+  [write-ahead-attempt-rows-and-settlement](memory/write-ahead-attempt-rows-and-settlement.md).
+- **A recorded error can settle a row early.** A row whose recorded error
+  proves that nothing was signed can move to FAILED at once, as issuance does
+  for a transient lookup error. See
   [pre-broadcast-error-classification](memory/pre-broadcast-error-classification.md).
-- **Verify on chain afterwards.** A sent row is a claim until the chain (or a
-  check job) shows the operation.
 
 ## 2. One-off and repair scripts
 
@@ -66,11 +82,18 @@ live job runs again from the top.
 ## 4. Checks and alerts
 
 - **Two outcomes:** a routine line, or a line that starts with `ALERT:`. That
-  prefix is the one string the operator searches for. See
-  [live-job-stuck-row-alert](memory/live-job-stuck-row-alert.md); stuck
-  write-ahead rows keep alerting every cycle as ruled there.
-- **For any other new check, alert on a new problem, not a standing one.**
-  Stay quiet until the problem changes or clears, or the alert gets ignored.
+  prefix is the one string the operator searches for.
+- **Some states alert every cycle by ruling.** A stuck write-ahead row alerts
+  every cycle ([live-job-stuck-row-alert](memory/live-job-stuck-row-alert.md)).
+  A Magi safety level at stop or above (a held stop, a contract-upgrade hold
+  or an exit level) alerts every cycle, and so does each live exit row that
+  ends FAILED ([magi-safety-rulings](memory/magi-safety-rulings.md), ruling of
+  2026-12-21).
+- **A new check that no ruling covers alerts when a problem appears or
+  changes,** not on every cycle while the problem stands. A repeated alert for
+  a standing problem trains the operator to skip `ALERT:` lines. Keep the
+  alerted state in the database: `sbirunner.sh` starts each job as a new
+  process, so process memory resets every pass.
 - **No hardcoded expected figures.** Derive the expected value from the
   database or chain at run time. A literal target goes stale silently.
 - **Stop before the cycle is due.** The runner is sequential, so one job that

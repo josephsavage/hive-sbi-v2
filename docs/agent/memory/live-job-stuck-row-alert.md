@@ -13,3 +13,5 @@ A live job prints a line that starts with `ALERT:` for each write-ahead row that
 **Why:** a stuck write-ahead row blocks later work by design. A held issuance blocks a re-issue, and a PENDING vote blocks every later L-cash vote. Without the alert, the job stops voting and prints only routine lines. The `ALERT:` prefix gives the operator one string to search for.
 
 **How to apply:** give each new write-ahead state in a live job the same alert, with the same prefix. Read the alert from the database alone, so that an outage of an external service cannot hide it. See [[token-issuance-design-invariants]] and [[lassecash-claim-lifecycle]].
+
+**Superseded in part on 2026-12-21:** a held row no longer blocks later work with no end. Once later rows from the same account settle, an unsettled row moves to FAILED. The alert for a stuck row stands. The code does not meet the new ruling yet. See [[write-ahead-attempt-rows-and-settlement]].
