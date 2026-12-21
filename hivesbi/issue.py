@@ -261,8 +261,14 @@ class TokenIssuer:
 
         The gate sets `_custom_json_called`. Without the gate the flag stays
         False through a real broadcast, so _engine_call must not trust it.
+
+        A wallet with no `blockchain` attribute returns False. Falling back to
+        self.hive would read the gate mark off an instance the wallet may not
+        broadcast through, and a timeout after a real broadcast would then be
+        marked as never broadcast (PR #142 review F1, 2026-12-02 and
+        2026-12-18).
         """
-        blockchain = getattr(self.engine_wallet, "blockchain", self.hive)
+        blockchain = getattr(self.engine_wallet, "blockchain", None)
         custom_json = getattr(blockchain, "custom_json", None)
         return getattr(custom_json, _BROADCAST_GATE_MARK, False) is True
 

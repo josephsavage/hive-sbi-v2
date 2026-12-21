@@ -277,6 +277,11 @@ The check fails closed. `TokenIssuer._engine_call` labels an error only when the
 engine wallet's `custom_json` is the gate. Without the gate, the flag cannot
 prove that no broadcast ran, so every error passes unchanged. A test now builds
 `TokenIssuer` through `__init__` and checks that `__init__` installs the gate.
+An engine wallet with no `blockchain` attribute also counts as ungated:
+`_broadcast_gate_installed` no longer falls back to the issuer's own `Hive`
+instance, which the wallet might not broadcast through (PR #142 review F1). A
+test covers such a wallet, and another runs the pinned nectarengine
+`Wallet.__init__` and checks that it keeps the gated instance as `blockchain`.
 
 ### A Unit Conversion row stays PENDING on every error
 
