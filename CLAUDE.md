@@ -150,6 +150,7 @@ Production runs these in order each cycle (see `sbirunner.sh`):
     upgrade lands; every other stop or exit stays until an operator clears it.
     Operator: `--accept-baseline`, `--clear-stop`, `--disable-trading`. Runs only
     from the runner, one instance at a time (`lassecash-single-instance.md`).
+    Settings, trip conditions and outcomes: [docs/magi_ops.md](docs/magi_ops.md).
 
 `hsbi_update_curation_rshares.py` and `hsbi_reset_rshares.py` exist but are
 **disabled** in the runner. The blacklist job runs separately on a daily systemd
