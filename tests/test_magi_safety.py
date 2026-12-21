@@ -27,6 +27,7 @@ import json
 import sys
 import types
 import unittest
+from dataclasses import replace
 from datetime import datetime, timedelta
 from unittest.mock import Mock, patch
 
@@ -83,6 +84,9 @@ class FakeMagi:
         self.refuse_dry_run = None
         self.dry_runs = []
         self.verdicts = {}
+        self.txs = []
+        self.tx_error = None
+        self.scans = []
 
     def node_info(self, url):
         info = self.nodes.get(url)
@@ -105,6 +109,12 @@ class FakeMagi:
 
     def token_balance(self, token_id, account):
         return self.tokens.get(token_id, 0)
+
+    def account_transactions(self, account, from_block):
+        self.scans.append(from_block)
+        if self.tx_error:
+            raise MagiError(self.tx_error)
+        return [t for t in self.txs if t["height"] >= from_block]
 
     def simulate_calls(self, caller, calls):
         self.dry_runs.append(calls)
@@ -130,6 +140,8 @@ class Store:
 
     def __init__(self):
         self.watch, self.reviews, self.positions, self.exits = {}, {}, {}, {}
+        self.registry = {}
+        self.scan = None
         self.next_id = 0
 
     def load_watch(self, conn):
@@ -155,8 +167,16 @@ class Store:
     def load_positions(self, conn, account):
         return {k: dict(v) for k, v in self.positions.items()}
 
-    def save_position(self, conn, account, pos, now):
+    def save_position(self, conn, account, pos, now, source=None, first_tx=None):
         self.positions[pos["pool_id"]] = dict(pos)
+        self.registry.setdefault(pos["pool_id"], {"source": source, "first_tx": first_tx,
+                                                  "discovered_at": now})
+
+    def load_scan(self, conn):
+        return dict(self.scan) if self.scan else None
+
+    def save_scan(self, conn, scan, now):
+        self.scan = dict(scan)
 
     def load_review(self, conn, a, b):
         return self.reviews.get((a, b))
@@ -204,7 +224,7 @@ class Store:
         names = ("load_watch", "save_seen", "accept_item", "load_hold", "save_hold",
                  "load_positions", "save_position", "load_review", "save_review",
                  "insert_exit_row", "update_exit_row", "recent_exit_targets",
-                 "exit_rows_with_status", "expire_hold")
+                 "exit_rows_with_status", "expire_hold", "load_scan", "save_scan")
         with contextlib.ExitStack() as stack:
             for name in names:
                 stack.enter_context(patch.object(ms, name, getattr(self, name)))
@@ -227,9 +247,9 @@ class LevelTests(unittest.TestCase):
         self.assertTrue(ms.most_serious([]).trading_allowed)
 
     def test_held_level_is_a_floor(self):
-        held = {"level": ms.EXIT_ALTERA, "pools": [POOL], "paid_exit": False, "reasons": ["x"]}
+        held = {"level": ms.EXIT_ALL_POOLS, "pools": [POOL], "paid_exit": False, "reasons": ["x"]}
         d = ms.most_serious([ms.Finding(ms.NONE, "fine", "")], held)
-        self.assertEqual((d.level, d.pools), (ms.EXIT_ALTERA, {POOL}))
+        self.assertEqual((d.level, d.pools), (ms.EXIT_ALL_POOLS, {POOL}))
 
     def test_paid_exit_comes_only_from_a_full_exit_finding(self):
         d = ms.most_serious([ms.Finding(ms.STOP, "a", "", paid_exit=True)])
@@ -285,7 +305,7 @@ class LevelTests(unittest.TestCase):
 
 
 class VerdictTests(unittest.TestCase):
-    categories = (ms.FULL_EXIT_FILES, ms.EXIT_ALTERA_FILES, ms.STOP_FILES, ms.PAUSE_FILES)
+    categories = (ms.FULL_EXIT_FILES, ms.EXIT_ALL_POOLS_FILES, ms.STOP_FILES, ms.PAUSE_FILES)
 
     def verdicts(self):
         yield None
@@ -321,8 +341,8 @@ class VerdictTests(unittest.TestCase):
     def test_unclear_or_failed_pulls_pools_on_execution_files_and_stops_elsewhere(self):
         for verdict in (None, {"verdict": "unclear", "confidence": "high"},
                         {"verdict": "increased", "confidence": "medium"}):
-            self.assertEqual(ms.level_for_verdict(ms.FULL_EXIT_FILES, verdict)[0], ms.EXIT_ALTERA)
-            self.assertEqual(ms.level_for_verdict(ms.EXIT_ALTERA_FILES, verdict)[0], ms.EXIT_ALTERA)
+            self.assertEqual(ms.level_for_verdict(ms.FULL_EXIT_FILES, verdict)[0], ms.EXIT_ALL_POOLS)
+            self.assertEqual(ms.level_for_verdict(ms.EXIT_ALL_POOLS_FILES, verdict)[0], ms.EXIT_ALL_POOLS)
             self.assertEqual(ms.level_for_verdict(ms.STOP_FILES, verdict)[0], ms.STOP)
             self.assertEqual(ms.level_for_verdict(ms.PAUSE_FILES, verdict)[0], ms.STOP)
 
@@ -360,9 +380,9 @@ class CategoryTests(unittest.TestCase):
             "modules/common/system-config/system-config.go": ms.FULL_EXIT_FILES,
             "modules/gateway/withdraw.go": ms.FULL_EXIT_FILES,
             "lib/btcvault/vault.go": ms.FULL_EXIT_FILES,
-            "modules/wasm/runtime.go": ms.EXIT_ALTERA_FILES,
-            "modules/state-processing/apply.go": ms.EXIT_ALTERA_FILES,
-            "modules/incentive-pendulum/wasm/applier.go": ms.EXIT_ALTERA_FILES,
+            "modules/wasm/runtime.go": ms.EXIT_ALL_POOLS_FILES,
+            "modules/state-processing/apply.go": ms.EXIT_ALL_POOLS_FILES,
+            "modules/incentive-pendulum/wasm/applier.go": ms.EXIT_ALL_POOLS_FILES,
             "modules/rc-system/rc.go": ms.STOP_FILES,
             "modules/p2p/peers.go": ms.PAUSE_FILES,
             "modules/gateway/withdraw_test.go": ms.LOG_ONLY_FILES,
@@ -576,12 +596,12 @@ class ReviewTests(unittest.TestCase):
     def test_high_increase_on_a_full_exit_file_leaves_magi(self):
         bad = {**GOOD, "verdict": "increased", "confidence": "high", "funds_path": "gateway"}
         d, _, _ = self.review([gofile("modules/gateway/w.go")], verdict=bad)
-        self.assertEqual((d.level, d.paid_exit, d.pools), (ms.FULL_EXIT, True, {POOL}))
+        self.assertEqual((d.level, d.paid_exit, d.pools), (ms.FULL_EXIT, True, set()))
 
     def test_risk_check_off_counts_as_unclear(self):
         d, record, check = self.review([gofile("modules/wasm/x.go")],
                                        risk_settings=risk(enabled=False))
-        self.assertEqual((d.level, record["status"]), (ms.EXIT_ALTERA, "FAILED"))
+        self.assertEqual((d.level, record["status"]), (ms.EXIT_ALL_POOLS, "FAILED"))
         check.assert_not_called()
 
     def test_failed_check_counts_as_unclear(self):
@@ -591,7 +611,7 @@ class ReviewTests(unittest.TestCase):
 
     def test_missing_patch_or_huge_diff_is_unclear_without_asking(self):
         d, _, check = self.review([gofile("modules/wasm/x.go", None)])
-        self.assertEqual(d.level, ms.EXIT_ALTERA)
+        self.assertEqual(d.level, ms.EXIT_ALL_POOLS)
         check.assert_not_called()
         d, _, check = self.review([gofile("modules/p2p/x.go", "+" * 50)],
                                   risk_settings=risk(max_diff_chars=10))
@@ -600,12 +620,13 @@ class ReviewTests(unittest.TestCase):
 
     def test_unreadable_diff_pulls_pools(self):
         d, record, check = self.review(None)
-        self.assertEqual((d.level, d.pools, record["status"]), (ms.EXIT_ALTERA, {POOL}, "FAILED"))
+        self.assertEqual((d.level, d.pools, record["status"]), (ms.EXIT_ALL_POOLS, set(), "FAILED"))
         check.assert_not_called()
 
     def test_router_or_held_pool_on_a_changed_line(self):
+        # The router reaches every pool: exit_all_pools names none, the exit takes them all.
         d, _, _ = self.review([gofile("modules/p2p/x.go", f"+{ROUTER}")])
-        self.assertEqual((d.level, d.pools), (ms.EXIT_ALTERA, {POOL}))
+        self.assertEqual((d.level, d.pools), (ms.EXIT_ALL_POOLS, set()))
         d, _, _ = self.review([gofile("modules/p2p/x.go", f"+{POOL}")])
         self.assertEqual((d.level, d.pools), (ms.EXIT_POOL, {POOL}))
 
@@ -618,12 +639,12 @@ class ReviewTests(unittest.TestCase):
 
     def test_unreadable_config_file_pulls_pools(self):
         d, _, _ = self.review([gofile(ms.PARAMS_PATH)], raw={})
-        self.assertEqual(d.level, ms.EXIT_ALTERA)
+        self.assertEqual(d.level, ms.EXIT_ALL_POOLS)
 
     def test_github_file_list_at_its_limit_is_unreadable(self):
         files = [gofile(f"docs/{i}.md") for i in range(300)]
         d, record, _ = self.review(files)
-        self.assertEqual((d.level, record["status"]), (ms.EXIT_ALTERA, "FAILED"))
+        self.assertEqual((d.level, record["status"]), (ms.EXIT_ALL_POOLS, "FAILED"))
 
 
 # --- the whole check ------------------------------------------------------------------------
@@ -745,7 +766,8 @@ class CheckTests(unittest.TestCase):
         self.baseline()
         self.magi.pending[ROUTER] = [{"code": "x", "activation_height": 5}]
         d = self.run_check()
-        self.assertEqual((d.level, d.pools), (ms.EXIT_ALTERA, {POOL}))
+        self.assertEqual((d.level, d.pools), (ms.EXIT_ALL_POOLS, set()))
+        self.assertEqual(ms.exit_pools(d, d.positions, safety()), {POOL})
 
     def test_consensus_proposal_is_a_full_exit(self):
         self.baseline()
@@ -793,13 +815,13 @@ class CheckTests(unittest.TestCase):
             self.magi.nodes[url] = node(commit="c2")
         get = fetcher([gofile("modules/wasm/x.go")])
         self.risk_check.side_effect = ms.RiskCheckError("down")
-        self.assertEqual(self.run_check(get=get).level, ms.EXIT_ALTERA)
+        self.assertEqual(self.run_check(get=get).level, ms.EXIT_ALL_POOLS)
         self.assertEqual(self.store.watch["node:git_commit"]["accepted"], "c1")
         # Retried after retry_minutes; a clean verdict now does not lower the hold.
         self.risk_check.side_effect = None
         self.risk_check.return_value = {**GOOD, "verdict": "decreased"}
         d = self.run_check(get=get, now=NOW + timedelta(minutes=11))
-        self.assertEqual(d.level, ms.EXIT_ALTERA)
+        self.assertEqual(d.level, ms.EXIT_ALL_POOLS)
         self.assertEqual(self.risk_check.call_count, 2)
 
     def test_failed_review_waits_before_retrying(self):
@@ -839,10 +861,10 @@ class GuardedCheckTests(unittest.TestCase):
 
     def test_held_exit_survives_a_failed_read(self):
         store = Store()
-        store.save_hold(None, ms.most_serious([ms.Finding(ms.EXIT_ALTERA, "x", "", (POOL,))]), NOW)
+        store.save_hold(None, ms.most_serious([ms.Finding(ms.EXIT_ALL_POOLS, "x", "", (POOL,))]), NOW)
         with store.patched(), patch.object(ms, "check", side_effect=MagiError("down")):
             d = ms.guarded_check(FakeDB(), None, safety(), risk(), NOW)
-        self.assertEqual(d.level, ms.EXIT_ALTERA)
+        self.assertEqual(d.level, ms.EXIT_ALL_POOLS)
 
     def test_database_down_is_a_stop(self):
         db = Mock()
@@ -851,6 +873,195 @@ class GuardedCheckTests(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             d = ms.guarded_check(db, None, safety(), risk(), NOW)
         self.assertEqual(d.level, ms.STOP)
+
+
+# --- pool discovery and the exit hierarchy -----------------------------------------------
+POOL2 = "vsc1BoaniA5HW56GuQy6pVdoZfMcVaaDfnC8kp"    # HBD/HIVE, reached through the router
+NOT_POOL = "vsc1NotAPool"
+
+
+def deposit_tx(trx, height, pool, status="CONFIRMED", kind="deposit"):
+    """A router execute call; the ledger pays the router and the pool, as on chain."""
+    return {"trx_id": trx, "height": height, "status": status,
+            "calls": [(ROUTER, "execute", json.dumps({"type": kind, "asset0": "hbd",
+                                                       "asset1": "hive"}))],
+            "ledger_to": [f"contract:{ROUTER}", f"contract:{pool}", f"hive:{ACCOUNT}"]}
+
+
+def add_liquidity_tx(trx, height, contract):
+    return {"trx_id": trx, "height": height, "status": "CONFIRMED",
+            "calls": [(contract, "add_liquidity", "573532082517|195839000")],
+            "ledger_to": [f"contract:{contract}"]}
+
+
+class DiscoveryTests(unittest.TestCase):
+    def test_router_deposits_and_direct_adds_name_pools(self):
+        records = [deposit_tx("t2", 20, POOL2), add_liquidity_tx("t1", 10, POOL),
+                   deposit_tx("t3", 30, POOL2)]
+        self.assertEqual(ms.deposit_pools(records, safety()), {POOL: "t1", POOL2: "t2"})
+
+    def test_only_confirmed_deposits_count_and_swaps_never_do(self):
+        records = [deposit_tx("t1", 10, POOL2, status="FAILED"),
+                   deposit_tx("t2", 11, POOL2, status="UNCONFIRMED"),
+                   deposit_tx("t3", 12, POOL2, kind="swap"),
+                   {**deposit_tx("t4", 13, POOL2), "calls": [(ROUTER, "execute", "not json")]}]
+        self.assertEqual(ms.deposit_pools(records, safety()), {})
+
+    def test_the_lassecash_core_and_router_are_never_pools(self):
+        # The account adds liquidity to the core pool, whose rewards are
+        # time-weighted: the check never tracks or exits it (ruling of 2026-12-21).
+        records = [add_liquidity_tx("t1", 10, CORE), add_liquidity_tx("t2", 11, ms.TOKEN_ID),
+                   deposit_tx("t3", 12, CORE)]
+        self.assertEqual(ms.deposit_pools(records, safety()), {})
+        self.assertNotIn(CORE, ms.tracked_pools(safety(), {CORE: {}}, {CORE: "t1"}))
+
+    def test_the_cursor_waits_for_transactions_that_are_not_final(self):
+        records = [deposit_tx("t1", 50, POOL2), deposit_tx("t2", 40, POOL2, status="INCLUDED"),
+                   deposit_tx("t3", 45, POOL2, status="UNCONFIRMED")]
+        self.assertEqual(ms.next_scan_block(records, 10), 40)
+        self.assertEqual(ms.next_scan_block(records[:1], 10), 50)
+        self.assertEqual(ms.next_scan_block([], 10), 10)
+
+    def test_a_failed_scan_alerts_once_and_keeps_the_cursor(self):
+        magi = FakeMagi()
+        magi.tx_error = "indexer down"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            found, scan = ms.discover_pools(magi, safety(), {"block": 70, "failing": False})
+            found2, scan2 = ms.discover_pools(magi, safety(), scan)
+            magi.tx_error = None
+            magi.txs = [deposit_tx("t1", 80, POOL2)]
+            found3, scan3 = ms.discover_pools(magi, safety(), scan2)
+        self.assertEqual((found, scan), ({}, {"block": 70, "failing": True}))
+        self.assertEqual(scan2, {"block": 70, "failing": True})
+        self.assertEqual(out.getvalue().count("ALERT:"), 1)
+        self.assertIn("pool discovery recovered", out.getvalue())
+        self.assertEqual((found3, scan3), ({POOL2: "t1"}, {"block": 80, "failing": False}))
+        self.assertEqual(magi.scans, [70, 70, 70])
+
+
+class PoolHierarchyTests(unittest.TestCase):
+    """Pools come from the account's deposits; a pool's own change leaves that
+    pool; a change that reaches every pool leaves every pool with LP."""
+
+    def setUp(self):
+        self.store = Store()
+        self.magi = FakeMagi()
+        self.magi.contracts[POOL2] = {"code": f"code-{POOL2}", "owner": "vsc.dao"}
+        self.magi.pools[POOL2] = pool_state(a1="hive", lp=7_000)
+        self.magi.txs = [deposit_tx("t1", 100, POOL2)]
+        self.risk_check = Mock(return_value=GOOD)
+        self.out = io.StringIO()
+
+    def run_check(self, settings=None, now=NOW):
+        with self.store.patched(), contextlib.redirect_stdout(self.out):
+            return ms.check(FakeDB(), self.magi, settings or safety(), risk(), now, no_fetch,
+                            self.risk_check)
+
+    def baseline(self):
+        self.assertEqual(self.run_check().level, ms.PAUSE)
+        self.assertTrue(self.run_check().trading_allowed)
+
+    def removals(self, d, settings=None):
+        steps = ms.plan_exits(d, d.positions, d.previous_positions, d.balances, [],
+                              settings or safety(), ms.SHADOW)
+        return sorted(s.target for s in steps if s.kind == ms.STEP_REMOVE)
+
+    def test_a_deposit_pool_is_tracked_watched_and_recorded(self):
+        self.baseline()
+        self.assertEqual(self.store.registry[POOL2]["source"], ms.SOURCE_DEPOSIT)
+        self.assertEqual(self.store.registry[POOL2]["first_tx"], "t1")
+        self.assertEqual(self.store.registry[POOL]["source"], ms.SOURCE_TRADE_POOL)
+        self.assertEqual(self.store.watch[f"contract:{POOL2}:code"]["accepted"], f"code-{POOL2}")
+        # The first scan reads the whole history; later scans start at the newest block.
+        self.assertEqual(self.magi.scans, [0, 100])
+        self.assertEqual(self.store.scan, {"block": 100, "failing": False})
+
+    def test_a_pool_upgrade_exits_only_that_pool(self):
+        self.baseline()
+        self.magi.contracts[POOL2]["code"] = "v2"
+        d = self.run_check()
+        self.assertEqual((d.level, d.pools), (ms.EXIT_POOL, {POOL2}))
+        self.assertEqual(self.removals(d), [POOL2])
+
+    def test_a_router_upgrade_exits_every_pool_with_lp(self):
+        self.baseline()
+        self.magi.pending[ROUTER] = [{"code": "x", "activation_height": 5}]
+        d = self.run_check()
+        self.assertEqual(d.level, ms.EXIT_ALL_POOLS)
+        self.assertEqual(self.removals(d), sorted([POOL, POOL2]))
+        self.assertIn("ALERT: Magi safety level exit_all_pools", ms.level_alert(d))
+
+    def test_a_full_exit_never_touches_the_core_pool(self):
+        self.magi.txs.append(add_liquidity_tx("t2", 101, CORE))
+        self.magi.pools[CORE] = pool_state(lp=10**5)
+        settings = ms.SafetySettings.from_config(
+            {"magi_safety": {"pools": [CORE]}, "lassecash_arb": {}})
+        settings = replace(settings, magi_nodes=NODES)
+        self.assertEqual(self.run_check(settings).level, ms.PAUSE)
+        for url in NODES:
+            self.magi.nodes[url] = node(suspended=True)
+        d = self.run_check(settings)
+        self.assertEqual(d.level, ms.FULL_EXIT)
+        self.assertNotIn(CORE, d.positions)
+        self.assertEqual(self.removals(d, settings), sorted([POOL, POOL2]))
+        # Even a decision that names the core pool leaves it in place.
+        d.pools.add(CORE)
+        d.positions[CORE] = position()
+        self.assertNotIn(CORE, ms.exit_pools(d, d.positions, settings))
+
+    def test_a_change_on_a_pool_without_lp_is_baseline_not_a_finding(self):
+        self.magi.pools[POOL2] = pool_state(a1="hive", lp=0)
+        self.baseline()
+        self.magi.contracts[POOL2]["code"] = "v2"
+        self.assertTrue(self.run_check().trading_allowed)
+        self.assertEqual(self.store.watch[f"contract:{POOL2}:code"]["accepted"], "v2")
+        # A new deposit there starts from the current code: no finding.
+        self.magi.pools[POOL2] = pool_state(a1="hive", lp=500)
+        self.assertTrue(self.run_check().trading_allowed)
+        self.magi.contracts[POOL2]["code"] = "v3"
+        self.assertEqual(self.run_check().pools, {POOL2})
+
+    def test_the_trade_pool_stops_trading_even_without_lp(self):
+        self.magi.pools[POOL] = pool_state(lp=0)
+        self.baseline()
+        self.magi.contracts[POOL]["code"] = "v2"
+        d = self.run_check()
+        self.assertEqual((d.level, d.pools), (ms.EXIT_POOL, {POOL}))
+        self.assertEqual(self.removals(d), [])
+
+    def test_a_contract_that_is_not_a_pool_is_not_tracked(self):
+        self.magi.pools[NOT_POOL] = {}
+        self.magi.txs.append(deposit_tx("t2", 101, NOT_POOL))
+        self.baseline()
+        self.assertNotIn(NOT_POOL, self.store.registry)
+        self.assertNotIn(f"contract:{NOT_POOL}:code", self.store.watch)
+
+    def test_a_failed_scan_keeps_the_known_pools(self):
+        self.baseline()
+        self.magi.tx_error = "indexer down"
+        self.magi.pending[ROUTER] = [{"code": "x", "activation_height": 5}]
+        d = self.run_check()
+        self.run_check()
+        self.assertEqual(self.removals(d), sorted([POOL, POOL2]))
+        self.assertEqual(self.store.scan, {"block": 100, "failing": True})
+        self.assertEqual(self.out.getvalue().count("ALERT: Magi pool discovery failed"), 1)
+
+    def test_a_pool_with_no_earlier_reading_waits_one_cycle(self):
+        # Deposit and router upgrade show up in the same cycle: the new pool has
+        # no earlier price for the guard, so its removal waits one cycle.
+        self.magi.txs = []
+        self.baseline()
+        self.magi.txs = [deposit_tx("t1", 100, POOL2)]
+        self.magi.pending[ROUTER] = [{"code": "x", "activation_height": 5}]
+        d = self.run_check()
+        steps = ms.plan_exits(d, d.positions, d.previous_positions, d.balances, [], safety(),
+                              ms.SHADOW)
+        status = {s.target: s for s in steps}
+        self.assertEqual((status[POOL].status, status[POOL2].status), (ms.SHADOW, ms.SKIPPED))
+        self.assertIn("no earlier reading", status[POOL2].reason)
+        d = self.run_check()
+        self.assertEqual(self.removals(d), sorted([POOL, POOL2]))
 
 
 # --- exits --------------------------------------------------------------------------------
@@ -868,7 +1079,8 @@ class PlanTests(unittest.TestCase):
     def plan(self, d, positions=None, previous=None, balances=None, bridged=(), refused=None,
              **settings):
         return ms.plan_exits(d, {POOL: position()} if positions is None else positions,
-                             previous or {}, balances or {"hbd": 0, "hive": 0}, list(bridged),
+                             {POOL: position()} if previous is None else previous,
+                             balances or {"hbd": 0, "hive": 0}, list(bridged),
                              safety(**settings), ms.SHADOW, refused)
 
     def test_stop_plans_nothing(self):
@@ -974,7 +1186,8 @@ class RunExitTests(unittest.TestCase):
 
     def run_exits(self, d, act=False, now=NOW, balances=None):
         d.positions = {POOL: position()}
-        d.previous_positions, d.balances = {}, balances or {"hbd": 0, "hive": 0}
+        d.previous_positions = {POOL: position()}
+        d.balances = balances or {"hbd": 0, "hive": 0}
         with self.store.patched():
             return ms.run_exits(FakeDB(), self.magi, safety(act=act), d, self.broadcast, now)
 
@@ -1010,7 +1223,7 @@ class RunExitTests(unittest.TestCase):
         def fail(op_id, body):
             raise RuntimeError("HSBI_NEVER_BROADCAST: offline")
         d = decision(ms.EXIT_POOL)
-        d.positions, d.previous_positions, d.balances = {POOL: position()}, {}, {}
+        d.positions, d.previous_positions, d.balances = {POOL: position()}, {POOL: position()}, {}
         with self.store.patched():
             ms.run_exits(FakeDB(), self.magi, safety(act=True), d, fail, NOW)
         self.assertEqual(self.store.exits[1]["status"], ms.FAILED)
@@ -1071,7 +1284,7 @@ class RunExitTests(unittest.TestCase):
     def test_an_exit_broadcast_that_never_reached_the_chain_alerts(self):
         self.fail_with = "HSBI_NEVER_BROADCAST: offline"
         d = decision(ms.EXIT_POOL)
-        d.positions, d.previous_positions, d.balances = {POOL: position()}, {}, {}
+        d.positions, d.previous_positions, d.balances = {POOL: position()}, {POOL: position()}, {}
         out = io.StringIO()
         with self.store.patched(), contextlib.redirect_stdout(out):
             ms.run_exits(FakeDB(), self.magi, safety(act=True), d, self.broadcast, NOW)
@@ -1154,6 +1367,30 @@ class SettingsTests(unittest.TestCase):
     def test_bad_confidence_falls_back_to_high(self):
         r = ms.RiskSettings.from_config({"magi_risk_assessment": {"auto_withdraw_min_confidence": "x"}})
         self.assertEqual(r.auto_withdraw_min_confidence, "high")
+
+    def test_the_trade_pool_is_always_a_pool_and_the_core_never_is(self):
+        cfg = {"magi_safety": {"pools": ["vsc1Extra", CORE, ms.TOKEN_ID, ROUTER, POOL]}}
+        s = ms.SafetySettings.from_config(cfg)
+        self.assertEqual(s.pools, (POOL, "vsc1Extra"))
+        self.assertEqual(s.trade_pool, POOL)
+        self.assertEqual(s.never_exit, {CORE, ms.TOKEN_ID, ROUTER})
+        moved = ms.SafetySettings.from_config({"lassecash_arb": {"altera_pool_id": "vsc1Other"}})
+        self.assertEqual((moved.pools, moved.trade_pool), (("vsc1Other",), "vsc1Other"))
+
+    def test_with_pools_watches_new_pools_and_keeps_the_other_roles(self):
+        s = safety().with_pools({POOL: {}, "vsc1New": {}, CORE: {}}, {"vsc1New"})
+        self.assertEqual(s.pools, (POOL, "vsc1New"))
+        self.assertEqual(dict(s.contracts)[CORE], ms.ROLE_LASSECASH)
+        self.assertEqual((s.exposed("vsc1New"), s.exposed(POOL)), (True, False))
+        self.assertTrue(safety().exposed("anything"))
+
+    def test_the_old_risk_path_category_name_still_reads(self):
+        r = ms.RiskSettings.from_config(
+            {"magi_risk_assessment": {"risk_paths": {"exit_altera": ["wasm", "vm"]}}})
+        self.assertEqual(dict(r.risk_paths)[ms.EXIT_ALL_POOLS_FILES], ("wasm", "vm"))
+        self.assertEqual(ms.LEVEL_NAMES[ms.EXIT_ALL_POOLS], "exit_all_pools")
+        # A hold saved before the rename keeps its level: levels are stored as numbers.
+        self.assertEqual(ms.EXIT_ALL_POOLS, 4)
 
 
 class SourceGuardTests(unittest.TestCase):
@@ -1297,7 +1534,8 @@ class DBTests(unittest.TestCase):
         self.conn = _DB_ENGINE.connect()
         self.trans = self.conn.begin()
         self.conn.exec_driver_sql("DELETE FROM magi_exit_log")
-        self.conn.exec_driver_sql("DELETE FROM magi_watch WHERE item = %s", (ms.HOLD_ITEM,))
+        self.conn.exec_driver_sql("DELETE FROM magi_watch WHERE item IN (%s, %s)",
+                                  (ms.HOLD_ITEM, ms.SCAN_ITEM))
 
     def tearDown(self):
         self.trans.rollback()
@@ -1340,6 +1578,25 @@ class DBTests(unittest.TestCase):
         held = ms.disable_trading(self.conn, NOW)
         self.assertEqual((held["level"], held["manual"]), (ms.STOP, True))
         self.assertEqual(ms.load_hold(self.conn)["manual"], True)
+
+    def test_the_registry_keeps_why_a_pool_is_tracked(self):
+        pos = {**position(), "pool_id": "vsc1RegistryTest"}
+        ms.save_position(self.conn, ACCOUNT, pos, NOW, source=ms.SOURCE_DEPOSIT, first_tx="t1")
+        ms.save_position(self.conn, ACCOUNT, {**pos, "lp": 0}, NOW + timedelta(hours=1))
+        row = self.conn.exec_driver_sql(
+            "SELECT source, first_tx, discovered_at, seen_at, lp FROM magi_positions "
+            "WHERE pool_id = %s AND account = %s", ("vsc1RegistryTest", ACCOUNT)).fetchone()
+        self.assertEqual(tuple(row), (ms.SOURCE_DEPOSIT, "t1", NOW, NOW + timedelta(hours=1), "0"))
+        self.assertEqual(ms.load_positions(self.conn, ACCOUNT)["vsc1RegistryTest"]["lp"], 0)
+
+    def test_the_scan_cursor_survives_accept_baseline(self):
+        self.assertIsNone(ms.load_scan(self.conn))
+        ms.save_scan(self.conn, {"block": 100, "failing": False}, NOW)
+        ms.save_scan(self.conn, {"block": 120, "failing": True}, NOW)
+        ms.save_hold(self.conn, ms.most_serious([ms.Finding(ms.STOP, "x", "")]), NOW)
+        ms.accept_all(self.conn, NOW)
+        self.assertEqual(ms.load_scan(self.conn), {"block": 120, "failing": True})
+        self.assertEqual(ms.load_hold(self.conn)["level"], ms.STOP)
 
 
 if __name__ == "__main__":

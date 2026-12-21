@@ -345,6 +345,9 @@ CREATE TABLE `magi_positions` (
   `total_lp` varchar(80) NOT NULL,
   `lp` varchar(80) NOT NULL,
   `seen_at` datetime NOT NULL,
+  `source` varchar(16) DEFAULT NULL,
+  `first_tx` varchar(64) DEFAULT NULL,
+  `discovered_at` datetime DEFAULT NULL,
   PRIMARY KEY (`pool_id`,`account`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;

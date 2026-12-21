@@ -30,7 +30,9 @@ The rulings behind the thresholds are in [agent/memory/](agent/memory/).
 | Trip condition | A condition that makes a job pause, stop, skip or defer work. |
 | Round trip | One arbitrage trade: buy LASSECASH in one pool, sell it in the other. The code and the `lassecash_arb_log` table call a round trip a "trip". |
 | Shadow run | A run that plans and dry-runs an operation, records it with status `SHADOW` or a "shadow run" note, and signs nothing. |
-| Level | The safety check's decision for one cycle: `none`, `pause`, `stop`, `exit_pool`, `exit_altera` or `full_exit`. |
+| Level | The safety check's decision for one cycle: `none`, `pause`, `stop`, `exit_pool`, `exit_all_pools` or `full_exit`. Before 2026-12-21, `exit_all_pools` was named `exit_altera`. |
+| Tracked pool | A pool that the check reads every cycle and keeps in `magi_positions`. See [3.1](#31-tracked-pools). |
+| Exposed pool | A tracked pool where the account holds LP, or the trade pool (`lassecash_arb.altera_pool_id`). Only a change to an exposed pool raises the level. |
 | Hold | A level of `stop` or above that the job saves in `magi_watch` (row `state:hold`). A hold survives restarts. |
 | HBD | Hive Backed Dollars. |
 | RC | Magi resource credits. Each Magi call reserves its `rc_limit` for 5 days. |
@@ -52,8 +54,9 @@ The rulings behind the thresholds are in [agent/memory/](agent/memory/).
   either job by hand while the runner loops. The operator commands in
   [section 6](#6-operator-commands) and `hsbi_lassecash_vote.py --backfill`
   sign nothing, so they are safe to run by hand.
-- Apply `sql/20261216_magi_safety.sql` and `sql/20261216_lassecash_arb.sql`
-  before you turn on `magi_safety` or `lassecash_arb`.
+- Apply `sql/20261216_magi_safety.sql`, `sql/20261221_magi_pool_registry.sql`
+  and `sql/20261216_lassecash_arb.sql` before you turn on `magi_safety` or
+  `lassecash_arb`.
 
 ## 2. Switches in `hsbi_lassecash_arb.py`
 
@@ -100,9 +103,9 @@ held level.
 | `none` | Runs | Nothing | Not applicable |
 | `pause` | Skipped this cycle | Nothing | The next cycle checks again. A pause is not saved. |
 | `stop` | Skipped | Nothing | Saved as a hold (see below) |
-| `exit_pool` | Skipped | Removes the account's LP from the pools named in the findings | Saved as a hold |
-| `exit_altera` | Skipped | Removes the account's LP from every pool in `magi_safety.pools` | Saved as a hold |
-| `full_exit` | Skipped | Removes LP from every watched pool, then sends HBD and HIVE back to Hive. BTC, ETH and USDC only print `ALERT:`. | Saved as a hold |
+| `exit_pool` | Skipped | Removes the account's LP from each pool whose own contract changed | Saved as a hold |
+| `exit_all_pools` | Skipped | Removes the account's LP from every tracked pool | Saved as a hold |
+| `full_exit` | Skipped | Removes LP from every tracked pool, then sends HBD and HIVE back to Hive. BTC, ETH and USDC only print `ALERT:`. | Saved as a hold |
 
 A hold is one of two kinds:
 
@@ -122,6 +125,67 @@ An exit level repeats every cycle while the hold stands. Each cycle plans the
 exits again from fresh positions, so an emptied pool produces no new step.
 **The job never adds liquidity back.** After an exit, the operator re-adds
 liquidity by hand.
+
+### 3.1 Tracked pools
+
+The job does not take the pool list from config. Each cycle it builds the
+list from four sources:
+
+| Source | `magi_positions.source` |
+|---|---|
+| The trade pool, `lassecash_arb.altera_pool_id`. Always tracked. | `trade_pool` |
+| Each id in `magi_safety.pools` | `config` |
+| Each pool that a deposit of `lassecash_arb.account` reached, found in the account's Magi transactions | `deposit` |
+| Each pool already in `magi_positions` | Kept from its first row |
+
+The job finds deposits this way:
+
+- It reads the account's Magi transactions with `findTransaction`, from the
+  block in the `magi_watch` row `state:pool_scan`. The first scan reads the
+  whole history.
+- A router `execute` call with payload type `deposit` names an asset pair,
+  not a pool. The pool is the contract that the transaction's ledger pays,
+  other than the router.
+- A direct `add_liquidity` call names the pool as the called contract.
+- Only `CONFIRMED` transactions count. The cursor stays at the oldest
+  transaction that is not final yet, so a deposit that confirms later is
+  still found.
+- A contract that takes a deposit but does not name two assets is not a pool,
+  and the job does not track it.
+
+The job never tracks the LasseCash core contract, its token or the router as
+pools. The core contract holds the LasseCash core pool, and the account holds
+LP there, but that pool pays time-weighted liquidity rewards. A fast exit
+would lose more than the risk it avoids (ruling of 2026-12-21). A change to
+the core contract stops trading only. An id in `magi_safety.pools` that names
+one of these contracts is ignored.
+
+When the transaction read fails, the job prints `ALERT: Magi pool discovery
+failed` once, and then a routine line each cycle until the read recovers. The
+cycle goes on with the pools already in `magi_positions`, and the cursor
+stays.
+
+The job reads every tracked pool each cycle and watches its code, owner and
+queued updates. A change to a pool that is not exposed becomes the baseline
+without a finding, so the baseline is current when the account deposits
+there again.
+
+### 3.2 Which pools an exit empties
+
+The exit levels form a hierarchy:
+
+| Level | Trigger | Pools emptied |
+|---|---|---|
+| `exit_pool` | A change to one exposed pool's own contract (code, queued update, owner), or a node release that names that pool | That pool only |
+| `exit_all_pools` | A change that reaches every pool: the router contract, a node release on contract execution, a release or config file that cannot be read, an unclear risk check on a `full_exit` file | Every tracked pool where the account holds LP |
+| `full_exit` | A consensus change, a halt, a bridge or vault rule (see [4](#4-safety-trip-conditions)) | Every tracked pool, then HBD and HIVE go home |
+
+The LasseCash core pool is never emptied, at any level.
+
+A pool that the job reads for the first time has no earlier price for the
+guard in [5.1](#51-step-order). Its removal is `SKIPPED` for one cycle with
+the reason `no earlier reading of this pool's price`, and goes out in the
+next cycle.
 
 ## 4. Safety trip conditions
 
@@ -155,8 +219,9 @@ these contracts. The contract ids come from the `lassecash_arb` block.
 |---|---|---|---|
 | `lassecash_arb.core_contract_id` | LasseCash core | `stop`, contract-upgrade hold | `stop`, manual |
 | `lassecash_arb.token_id` | LASSECASH token | `stop`, contract-upgrade hold | `stop`, manual |
-| Each pool in `magi_safety.pools` | Pool | `exit_pool` for that pool, contract-upgrade hold | `exit_pool`, manual |
-| `lassecash_arb.router_id` | DEX router | `exit_altera`, contract-upgrade hold | `exit_altera`, manual |
+| Each exposed tracked pool | Pool | `exit_pool` for that pool, contract-upgrade hold | `exit_pool`, manual |
+| A tracked pool that is not exposed | Pool | No finding. The new value becomes the baseline. | No finding |
+| `lassecash_arb.router_id` | DEX router | `exit_all_pools`, contract-upgrade hold | `exit_all_pools`, manual |
 
 Resume time of a contract-upgrade hold:
 
@@ -180,7 +245,7 @@ serious category of its files.
 |---|---|
 | `log_only` | `_test.go`, a `test/` or `tests/` folder, a `doc/` or `docs/` folder, `.md`, `README`, `LICENSE`, `.txt` |
 | `full_exit` | `consensusversion`, `system-config`, `params`, `gateway`, `tss`, `vaultrotation`, `lib/btcvault`, `ledger-system`, `governance`, `election-proposer`, `block-producer` |
-| `exit_altera` | `wasm`, `contract`, `state-processing` |
+| `exit_all_pools` | `wasm`, `contract`, `state-processing` |
 | `stop_trading` | `incentive-pendulum`, `rc-system` |
 | `pause` | Any other file |
 
@@ -188,16 +253,16 @@ serious category of its files.
 
 | Condition | Level |
 |---|---|
-| The compare cannot be read, or lists 300 files (the GitHub limit) | `exit_altera` |
-| A changed line names a pool in `magi_safety.pools` | `exit_pool` for that pool |
-| A changed line names the router | `exit_altera` |
+| The compare cannot be read, or lists 300 files (the GitHub limit) | `exit_all_pools` |
+| A changed line names an exposed tracked pool | `exit_pool` for that pool |
+| A changed line names the router | `exit_all_pools` |
 | A changed line names the LasseCash core or token contract | `stop` |
 | A changed key in `MainnetConfig()` (`system-config.go`) or in `params.go` matches gateway, bridge, tss, vault, timelock, consensus, signer, election, emergency, recovery, threshold, multisig, evm, btc, ethereum, usdc, mapping or Eth | `full_exit` |
 | A changed key matches fee, slip or pendulum | `stop` |
 | A changed key ends in `height` | `stop` |
 | A changed key matches rc, limit or tx | `stop` |
 | Any other changed key | `pause` |
-| `system-config.go` or `params.go` cannot be read | `exit_altera` |
+| `system-config.go` or `params.go` cannot be read | `exit_all_pools` |
 
 A key that appears with the value 0 counts as no change.
 
@@ -206,8 +271,8 @@ risk check. The verdict sets a level by this table:
 
 | Release category | `increased`, confidence at or above `auto_withdraw_min_confidence` | `increased` below that confidence, `unclear`, or no verdict | `unchanged` or `decreased`, any confidence |
 |---|---|---|---|
-| `full_exit` | `full_exit` | `exit_altera` | `stop` |
-| `exit_altera` | `exit_altera` | `exit_altera` | `stop` |
+| `full_exit` | `full_exit` | `exit_all_pools` | `stop` |
+| `exit_all_pools` | `exit_all_pools` | `exit_all_pools` | `stop` |
 | `stop_trading` | `stop` | `stop` | `stop` |
 | `pause` | `stop` | `stop` | `pause` |
 | `log_only` | `none` | `none` | `none` |
@@ -226,8 +291,8 @@ risk check. The verdict sets a level by this table:
 
 **With `magi_risk_assessment.enabled` off**, every release that changes a file
 outside `log_only` has no verdict. Such a release sets at least `stop` with a
-manual hold. A release that touches a `full_exit` or `exit_altera` file also
-pulls the liquidity from every watched pool.
+manual hold. A release that touches a `full_exit` or `exit_all_pools` file
+also pulls the liquidity from every tracked pool.
 
 ### 4.5 Withdrawal addresses
 
@@ -245,7 +310,10 @@ the steps below. Each step writes a row to `magi_exit_log`: `SHADOW` with
 ### 5.1 Step order
 
 1. **Pool removals.** For each target pool where the account holds LP, the job
-   plans `remove_liquidity` for the whole LP.
+   plans `remove_liquidity` for the whole LP. The call goes to the pool
+   contract directly, not through the router.
+   - The job has no earlier reading of the pool: the step is `SKIPPED` and
+     retried next cycle.
    - The pool's reserve ratio moved more than `price_move_guard_pct` since the
      last cycle: the step is `SKIPPED` and retried next cycle.
      `remove_liquidity` takes no minimum out, so a skewed pool would pay out
@@ -334,9 +402,9 @@ combines with either.
 |---|---|---|---|---|
 | `enabled` | `false` | `false` | Runs the safety check and the exits phase in every arbitrage run. | Off: no watching, no exits, and round trips stay `SHADOW`. |
 | `act` | `false` | `false` | Lets exit steps sign. | Off: exits are `SHADOW` rows. On: the job needs the active key of `lassecash_arb.account`. |
-| `pools` | Altera pool id | `[lassecash_arb.altera_pool_id]` | Pools where the account holds LP. Each pool is watched with the pool role and is an exit target. | The job never watches or empties a pool that is not listed. |
+| `pools` | `[]` | `[]` | Extra pools to track, in addition to the trade pool and the pools that the account's deposits reached. See [3.1](#31-tracked-pools). | A listed pool is tracked before any deposit shows up. Ids of the LasseCash core, its token or the router are ignored. |
 | `min_nodes` | `2` | `2` | Number of Magi nodes that must answer each check. | Fewer answers: `pause`. A value above the number of configured nodes pauses every cycle. |
-| `node_repo` | `vsc-eco/go-vsc-node` | `vsc-eco/go-vsc-node` | GitHub repository for release diffs and config files. | A wrong repository makes every release unreadable: `exit_altera`. |
+| `node_repo` | `vsc-eco/go-vsc-node` | `vsc-eco/go-vsc-node` | GitHub repository for release diffs and config files. | A wrong repository makes every release unreadable: `exit_all_pools`. |
 | `deployment_compose_url` | `""` | `""` | URL of a Docker Compose file whose `image:` tags are watched. | Empty: not watched. Unreadable: logged, no finding. A tag change: `stop`. |
 | `max_bridge_fee_pct` | `5` | `5` | Highest bridge fee, as a percent of value, for a BTC, ETH or USDC exit. | Fee above it: the asset stays on Magi. |
 | `min_fee_exit_value_hbd` | `"100"` | `"100"` | Value a bridged balance must exceed before it may leave Magi. | At or below it: the asset stays on Magi. |
@@ -360,10 +428,10 @@ accepts a new item without a finding.
 | `enabled` | `false` | `false` | Sends each node release outside `log_only` to Claude. | Off: every such release has no verdict, so it sets at least `stop`. See [4.4](#44-node-releases). |
 | `model` | `claude-opus-5-5` | `claude-opus-5-5` | Model for the risk check. | None beyond the verdict quality. |
 | `effort` | `high` | `high` | Effort level for the risk check. | None beyond the verdict quality. |
-| `auto_withdraw_min_confidence` | `high` | `high` | Lowest confidence at which an `increased` verdict on a `full_exit` file sets `full_exit`. An invalid value reads as `high`. | Below it, the same verdict sets `exit_altera`: pools are emptied, and HBD, HIVE and bridged assets stay on Magi. |
+| `auto_withdraw_min_confidence` | `high` | `high` | Lowest confidence at which an `increased` verdict on a `full_exit` file sets `full_exit`. An invalid value reads as `high`. | Below it, the same verdict sets `exit_all_pools`: pools are emptied, and HBD, HIVE and bridged assets stay on Magi. |
 | `max_diff_chars` | `400000` | `400000` | Largest diff, in characters, that the check sends. | A larger diff: no verdict, and the job does not call Claude. |
 | `retry_minutes` | `10` | `10` | Wait before a failed review runs again. | The failed review's findings stand until the retry. |
-| `risk_paths` | Not in the example | The fragments in [4.4](#44-node-releases) | Replaces the fragment list of `full_exit`, `exit_altera` or `stop_trading`. | Moves files between categories, and so changes the level a release sets. |
+| `risk_paths` | Not in the example | The fragments in [4.4](#44-node-releases) | Replaces the fragment list of `full_exit`, `exit_all_pools` or `stop_trading`. The old key `exit_altera` still reads as `exit_all_pools`. | Moves files between categories, and so changes the level a release sets. |
 
 The API key comes only from the `ANTHROPIC_API_KEY` environment variable. A
 missing key means no verdict.
@@ -375,8 +443,8 @@ missing key means no verdict.
 | `enabled` | `false` | `false` | Runs the trade phase. | Off: no round trips. The job still runs when `magi_safety.enabled` is on. |
 | `broadcast` | `false` | `false` | Lets the trade phase sign. | Off: one `SHADOW` row per run. On: refused unless `magi_safety.enabled` is on. |
 | `account` | `sbi-tokens` | `sbi-tokens` | The account that trades, and the account that the safety check watches and exits. | Its active key must be in the `keys` table when `broadcast` or `magi_safety.act` is on. |
-| `core_contract_id` | `vsc1Be4T...` | Same id | LasseCash core contract, which holds the core pool. | Also a watched contract with the LasseCash role. |
-| `altera_pool_id` | `vsc1BrBF...` | Same id | The Altera LASSECASH/HBD pool. | Also the default for `magi_safety.pools`. |
+| `core_contract_id` | `vsc1Be4T...` | Same id | LasseCash core contract, which holds the core pool. | Also a watched contract with the LasseCash role. The safety check never exits the core pool. |
+| `altera_pool_id` | `vsc1BrBF...` | Same id | The Altera LASSECASH/HBD pool. | Also the trade pool: always tracked, and a change to it stops trading even when the account holds no LP there. |
 | `router_id` | `vsc1Brvi...` | Same id | The DEX router that every Altera swap goes through. | Also a watched contract with the router role. |
 | `token_id` | `vsc1BUDs...` | Same id | The LASSECASH token contract. | Also a watched contract with the LasseCash role. |
 | `profit_floor_hbd` | `"0.001"` | `"0.001"` | Lowest dry-run profit, after fees, for a round trip. | Lower profit: no round trip. The sell leg's minimum out is HBD in plus this floor, so Magi refuses a sale that would earn less. |
@@ -499,6 +567,7 @@ Search the journal with `journalctl -u sbirunner | grep ALERT`.
 | `ALERT: Magi safety level` | Arbitrage | A hold at `stop` or above. Repeats every cycle. | [Section 6](#6-operator-commands) |
 | `ALERT: Magi exit withdraw <asset>: ... needs manual withdrawal` | Arbitrage | A bridged asset passed every exit check. Repeats every 6 hours. | Withdraw the asset by hand. |
 | `ALERT: Magi exit: <asset> balance unreadable` | Arbitrage | The job could not read a bridged balance. The other steps went out. | Check the token id and the Magi nodes. |
+| `ALERT: Magi pool discovery failed` | Arbitrage | The job could not read the account's Magi transactions. It tracks only the pools already known. Prints once, when the failure starts. | Check the Magi nodes. A deposit made during the failure is found when the read recovers. |
 | `ALERT: FAILED Magi exit` | Arbitrage | A live exit step ended `FAILED`. The next cycle plans it again. | Read `magi_exit_log.error_message`. |
 | `ALERT: stuck ... Magi exit` | Arbitrage | A live exit row is unsettled 6 hours after the send. | Find the transaction on chain. |
 | `ALERT: stuck ... LASSECASH arbitrage trip` | Arbitrage | A round trip is unsettled after 6 hours. Trading is blocked. | Find the transaction on chain. |
@@ -508,9 +577,9 @@ Search the journal with `journalctl -u sbirunner | grep ALERT`.
 
 | Table | Written by | Contents |
 |---|---|---|
-| `magi_watch` | Safety check | Each watched value as accepted and as last seen. The row `state:hold` holds the hold. |
+| `magi_watch` | Safety check | Each watched value as accepted and as last seen. The row `state:hold` holds the hold. The row `state:pool_scan` holds the pool discovery cursor. `--accept-baseline` changes neither row. |
 | `magi_risk_review` | Safety check | One row per node release reviewed: category, verdict, findings, error. |
-| `magi_positions` | Safety check | The account's LP and the reserves in each watched pool, as last read. The price guard compares against it. |
+| `magi_positions` | Safety check | The registry of tracked pools: one row per pool, with the account's LP and the reserves as last read, and why the pool is tracked (`source`, `first_tx`, `discovered_at`). The price guard compares against it. |
 | `magi_exit_log` | Exits phase | One row per exit step: `SHADOW`, `SKIPPED`, `PENDING`, `BROADCAST`, `CONFIRMED` or `FAILED`. |
 | `lassecash_arb_log` | Trade phase | One row per round trip, intent against outcome. `PAUSED` rows mark a front-run pause. |
 | `lassecash_votes` | Vote job | One row per candidate post and its vote. |

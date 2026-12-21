@@ -4,13 +4,25 @@ hsbi_lassecash_arb.py runs this check at the start of every cycle, before any
 trade. It decides one response level for the cycle, from least to most
 serious:
 
-    none        trade as usual
-    pause       no trade this cycle
-    stop        no trade until an operator clears it (--clear-stop)
-    exit_pool   stop, and take the account's liquidity out of one pool
-    exit_altera stop, and take it out of every watched pool
-    full_exit   stop, empty the pools, send HBD and HIVE home to Hive, and send
-                BTC/ETH/USDC out when the rules below allow it
+    none           trade as usual
+    pause          no trade this cycle
+    stop           no trade until an operator clears it (--clear-stop)
+    exit_pool      stop, and take the account's liquidity out of the pools
+                   whose own contract changed
+    exit_all_pools stop, and take it out of every pool the account holds LP in,
+                   after a change that reaches every pool (the router, a node
+                   release on contract execution)
+    full_exit      stop, empty the pools, send HBD and HIVE home to Hive, and
+                   send BTC/ETH/USDC out when the rules below allow it
+
+The pools are not a config list. Each cycle the check reads the account's Magi
+transactions, finds the pools it deposited into (router deposits and direct
+add_liquidity calls), and keeps every pool in magi_positions with the LP last
+read (ruling of 2026-12-21). magi_safety.pools only adds pools, and the
+Altera pool that the arbitrage trades through is always tracked. The LasseCash
+core contract also holds a pool, but the check never exits it: its liquidity
+rewards are time-weighted, so a fast exit costs more than the risk it avoids.
+A change to the core contract stops trading only.
 
 The design and every threshold come from the safety addendum Joseph approved
 on 2026-12-16 ("Build it"). The rules, in short:
@@ -70,7 +82,7 @@ import json
 import re
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
 from hivesbi.lassecash import (
@@ -93,21 +105,23 @@ from hivesbi.magi import DEFAULT_MAGI_NODES, MagiError, qualify
 LOG = "magi_safety"
 
 # --- response levels -----------------------------------------------------------
-NONE, PAUSE, STOP, EXIT_POOL, EXIT_ALTERA, FULL_EXIT = range(6)
+NONE, PAUSE, STOP, EXIT_POOL, EXIT_ALL_POOLS, FULL_EXIT = range(6)
 LEVEL_NAMES = {
     NONE: "none",
     PAUSE: "pause",
     STOP: "stop",
     EXIT_POOL: "exit_pool",
-    EXIT_ALTERA: "exit_altera",
+    EXIT_ALL_POOLS: "exit_all_pools",
     FULL_EXIT: "full_exit",
 }
 
-# Watched contract roles and the level a change to one sets.
-ROLE_LASSECASH = "lassecash"   # LasseCash core and token: stop trading both pools
+# Watched contract roles and the level a change to one sets. The two levels of
+# pool exit form a hierarchy: a change to one pool's own contract leaves that
+# pool; a change that reaches every pool (the router) leaves every pool.
+ROLE_LASSECASH = "lassecash"   # LasseCash core and token: stop trading; never exit the core pool
 ROLE_POOL = "pool"             # a pool the account holds liquidity in: leave it
 ROLE_ROUTER = "router"         # the dex router: leave every pool
-ROLE_LEVEL = {ROLE_LASSECASH: STOP, ROLE_POOL: EXIT_POOL, ROLE_ROUTER: EXIT_ALTERA}
+ROLE_LEVEL = {ROLE_LASSECASH: STOP, ROLE_POOL: EXIT_POOL, ROLE_ROUTER: EXIT_ALL_POOLS}
 
 # Price pools (go-vsc-node MainnetConfig, 2026-12-12; not checked live).
 BTC_HBD_POOL = "vsc1BVb95YKRHAEy24XgRSaW4L6d9vB88AdwjM"
@@ -123,21 +137,21 @@ PARAMS_PATH = "modules/common/params/params.go"
 # Node release files by category. A file takes the most serious category any
 # fragment matches; tests and docs are logged only, whatever their folder.
 FULL_EXIT_FILES = "full_exit"
-EXIT_ALTERA_FILES = "exit_altera"
+EXIT_ALL_POOLS_FILES = "exit_all_pools"
 STOP_FILES = "stop_trading"
 PAUSE_FILES = "pause"
 LOG_ONLY_FILES = "log_only"
-CATEGORY_RANK = {LOG_ONLY_FILES: 0, PAUSE_FILES: 1, STOP_FILES: 2, EXIT_ALTERA_FILES: 3,
+CATEGORY_RANK = {LOG_ONLY_FILES: 0, PAUSE_FILES: 1, STOP_FILES: 2, EXIT_ALL_POOLS_FILES: 3,
                  FULL_EXIT_FILES: 4}
 # The categories a risk list names. A release on one of them stops trading until
 # an operator clears it, whatever the verdict (ruling of 2026-12-18).
-RISK_LIST_CATEGORIES = (STOP_FILES, EXIT_ALTERA_FILES, FULL_EXIT_FILES)
+RISK_LIST_CATEGORIES = (STOP_FILES, EXIT_ALL_POOLS_FILES, FULL_EXIT_FILES)
 DEFAULT_RISK_PATHS = {
     FULL_EXIT_FILES: (
         "consensusversion", "system-config", "params", "gateway", "tss", "vaultrotation",
         "lib/btcvault", "ledger-system", "governance", "election-proposer", "block-producer",
     ),
-    EXIT_ALTERA_FILES: ("wasm", "contract", "state-processing"),
+    EXIT_ALL_POOLS_FILES: ("wasm", "contract", "state-processing"),
     STOP_FILES: ("incentive-pendulum", "rc-system"),
 }
 LOG_ONLY_PATTERN = re.compile(
@@ -172,6 +186,16 @@ STUCK_EXIT_AGE = timedelta(hours=6)
 NO_VERDICT = "no Magi verdict"
 
 HOLD_ITEM = "state:hold"
+# The pool discovery cursor: {"block": Hive block to scan from, "failing": bool}.
+SCAN_ITEM = "state:pool_scan"
+# magi_watch rows under this prefix hold the job's own state, not watched values.
+STATE_PREFIX = "state:"
+# findTransaction statuses that no longer change.
+FINAL_TX_STATUSES = ("CONFIRMED", "FAILED")
+# Where a pool in magi_positions came from.
+SOURCE_TRADE_POOL = "trade_pool"
+SOURCE_CONFIG = "config"
+SOURCE_DEPOSIT = "deposit"
 
 # A contract-upgrade hold (ruling of 2026-12-18): Magi holds a queued contract
 # update for CONTRACT_UPGRADE_COOLDOWN, and trading resumes RESUME_AFTER_UPGRADE
@@ -215,6 +239,12 @@ class SafetySettings:
     price_move_guard_pct: float = 5.0
     price_pools: tuple = tuple(sorted(DEFAULT_PRICE_POOLS.items()))
     bridged: tuple = ()          # ((asset, token_id, address, fee_estimate_milli or None), ...)
+    # The pool the arbitrage trades through. A change to it stops trading even
+    # when the account holds no LP there.
+    trade_pool: str = ALTERA_POOL_ID
+    # The pools where a change matters this cycle (LP above zero, or the trade
+    # pool). None means every pool in `contracts`. check() sets it.
+    exposed_pools: frozenset = None
 
     @property
     def pools(self):
@@ -224,9 +254,36 @@ class SafetySettings:
     def router_id(self):
         return next((cid for cid, role in self.contracts if role == ROLE_ROUTER), ROUTER_ID)
 
+    @property
+    def never_exit(self):
+        """Contracts the check never removes liquidity from: the LasseCash core and token, the router.
+
+        The LasseCash core pool pays time-weighted liquidity rewards, so a fast
+        exit costs more than it saves (ruling of 2026-12-21).
+        """
+        return frozenset(cid for cid, role in self.contracts if role != ROLE_POOL)
+
+    def exposed(self, pool_id):
+        """True when a change to this pool should raise the level this cycle."""
+        return self.exposed_pools is None or pool_id in self.exposed_pools
+
+    def with_pools(self, pool_ids, exposed):
+        """These settings, watching `pool_ids` as pools, with `exposed` as the pools that matter."""
+        keep = [(cid, role) for cid, role in self.contracts if role != ROLE_POOL]
+        never = {cid for cid, _ in keep}
+        pools = [(cid, ROLE_POOL) for cid in sorted(set(pool_ids)) if cid not in never]
+        return replace(self, contracts=tuple(keep + pools), exposed_pools=frozenset(exposed))
+
     @classmethod
     def from_config(cls, cfg):
-        """Read the optional `magi_safety` block of config.json. A missing block means off."""
+        """Read the optional `magi_safety` block of config.json. A missing block means off.
+
+        The trade pool (lassecash_arb.altera_pool_id) is always a pool.
+        magi_safety.pools adds pools to the ones the check finds on chain. An
+        id there that names the LasseCash core, its token or the router is
+        left out: those contracts keep their own role, and the check never
+        exits them.
+        """
         block = cfg.get("magi_safety") or {}
         arb = cfg.get("lassecash_arb") or {}
         contracts = [
@@ -234,8 +291,11 @@ class SafetySettings:
             (arb.get("token_id", TOKEN_ID), ROLE_LASSECASH),
             (arb.get("router_id", ROUTER_ID), ROLE_ROUTER),
         ]
-        for pool_id in block.get("pools") or [arb.get("altera_pool_id", ALTERA_POOL_ID)]:
-            contracts.append((pool_id, ROLE_POOL))
+        never = {cid for cid, _ in contracts}
+        trade_pool = arb.get("altera_pool_id", ALTERA_POOL_ID)
+        for pool_id in dict.fromkeys([trade_pool, *(block.get("pools") or [])]):
+            if pool_id and pool_id not in never:
+                contracts.append((pool_id, ROLE_POOL))
         prices = dict(DEFAULT_PRICE_POOLS)
         prices.update({k.lower(): v for k, v in (block.get("price_pools") or {}).items() if v})
         bridged = []
@@ -263,6 +323,7 @@ class SafetySettings:
             price_move_guard_pct=float(block.get("price_move_guard_pct", 5)),
             price_pools=tuple(sorted(prices.items())),
             bridged=tuple(bridged),
+            trade_pool=trade_pool,
         )
 
 
@@ -286,6 +347,8 @@ class RiskSettings:
         block = cfg.get("magi_risk_assessment") or {}
         paths = dict(DEFAULT_RISK_PATHS)
         for category, fragments in (block.get("risk_paths") or {}).items():
+            # "exit_altera" is the category's name before 2026-12-21.
+            category = EXIT_ALL_POOLS_FILES if category == "exit_altera" else category
             if category in CATEGORY_RANK and category != LOG_ONLY_FILES:
                 paths[category] = tuple(fragments)
         confidence = block.get("auto_withdraw_min_confidence", "high")
@@ -439,7 +502,7 @@ def level_for_verdict(category, verdict, min_confidence="high"):
       log_only files                       -> none, whatever the verdict
       increased, confidence >= min, on a full-exit file -> full exit (paid exits allowed)
       increased (any other) or unclear/failed:
-          full-exit or contract-execution file -> exit_altera (free pool pulls)
+          full-exit or contract-execution file -> exit_all_pools (free pool pulls)
           any other risk file                  -> stop
       unchanged or decreased, at any confidence:
           a file on a risk list                -> stop, until an operator clears it
@@ -462,7 +525,7 @@ def level_for_verdict(category, verdict, min_confidence="high"):
             CONFIDENCE_RANK.get(confidence, 0) >= CONFIDENCE_RANK[min_confidence]:
         level, paid = FULL_EXIT, True
     elif kind in ("increased", "unclear"):
-        level = EXIT_ALTERA if category in (FULL_EXIT_FILES, EXIT_ALTERA_FILES) else STOP
+        level = EXIT_ALL_POOLS if category in (FULL_EXIT_FILES, EXIT_ALL_POOLS_FILES) else STOP
         paid = False
     else:
         level = STOP if category in RISK_LIST_CATEGORIES else PAUSE
@@ -777,8 +840,7 @@ def review_release(from_commit, to_commit, safety, risk, positions_summary, get=
     except (urllib.error.URLError, OSError, ValueError) as exc:
         record.update(status="FAILED", category=FULL_EXIT_FILES, error=f"diff unreadable: {exc}")
         level, paid = level_for_verdict(FULL_EXIT_FILES, None)
-        return [Finding(level, "release diff could not be read", f"{to_commit}: {exc}",
-                        pools=safety.pools)], record
+        return [Finding(level, "release diff could not be read", f"{to_commit}: {exc}")], record
 
     findings = []
     paths = dict(risk.risk_paths)
@@ -788,18 +850,19 @@ def review_release(from_commit, to_commit, safety, risk, positions_summary, get=
     category = worst_category([f["category"] for f in files])
     record["category"] = category
 
-    # Held pools or the router named on a changed line: leave them.
+    # A held pool named on a changed line: leave that pool. The router: leave every pool.
     for f in files:
         if f["category"] == LOG_ONLY_FILES:
             continue
         for cid in changed_ids(f.get("patch"), watched):
             role = dict(safety.contracts)[cid]
             if role == ROLE_POOL:
-                findings.append(Finding(EXIT_POOL, "hard rule: held pool named in release",
-                                        f"{f['filename']} {cid}", pools=(cid,)))
+                if safety.exposed(cid):
+                    findings.append(Finding(EXIT_POOL, "hard rule: held pool named in release",
+                                            f"{f['filename']} {cid}", pools=(cid,)))
             elif role == ROLE_ROUTER:
-                findings.append(Finding(EXIT_ALTERA, "hard rule: router named in release",
-                                        f"{f['filename']} {cid}", pools=safety.pools))
+                findings.append(Finding(EXIT_ALL_POOLS, "hard rule: router named in release",
+                                        f"{f['filename']} {cid}"))
             else:
                 findings.append(Finding(STOP, "LasseCash contract named in release",
                                         f"{f['filename']} {cid}"))
@@ -813,8 +876,8 @@ def review_release(from_commit, to_commit, safety, risk, positions_summary, get=
             old = parser(raw_file(safety.node_repo, from_commit, path, get))
             new = parser(raw_file(safety.node_repo, to_commit, path, get))
         except (urllib.error.URLError, OSError, ValueError) as exc:
-            findings.append(Finding(EXIT_ALTERA, "config file could not be read",
-                                    f"{path}: {exc}", pools=safety.pools))
+            findings.append(Finding(EXIT_ALL_POOLS, "config file could not be read",
+                                    f"{path}: {exc}"))
             continue
         findings += hard_rule_findings(config_changes(old, new), path.rsplit("/", 1)[-1])
 
@@ -835,18 +898,17 @@ def review_release(from_commit, to_commit, safety, risk, positions_summary, get=
             except RiskCheckError as exc:
                 error = str(exc)
         level, paid = level_for_verdict(category, verdict, risk.auto_withdraw_min_confidence)
-        pools = safety.pools if level in (EXIT_ALTERA, FULL_EXIT) else ()
         if verdict is None:
             record.update(status="FAILED", error=error)
             findings.append(Finding(level, f"risk check unclear ({category} files)",
-                                    f"{to_commit}: {error}", pools=pools))
+                                    f"{to_commit}: {error}"))
         else:
             record["verdict"] = verdict
             findings.append(Finding(
                 level, f"risk check: {verdict['verdict']}, {verdict['confidence']} confidence "
                        f"({category} files)",
                 f"{to_commit}: {verdict['reasoning']} {verdict['funds_path']}".strip(),
-                pools=pools, paid_exit=paid))
+                paid_exit=paid))
     return findings, record
 
 
@@ -893,7 +955,7 @@ def observe(magi, settings, get=http_get):
         if any(i.get("processing_suspended") for _, i in infos):
             findings.append(Finding(FULL_EXIT, "Magi processing suspended (recovery or halt)",
                                     ", ".join(u for u, i in infos if i.get("processing_suspended")),
-                                    pools=settings.pools, paid_exit=True))
+                                    paid_exit=True))
     for cid, _role in settings.contracts:
         contract = magi.find_contract(cid) or {}
         observed[f"contract:{cid}:code"] = contract.get("code") or ""
@@ -932,20 +994,26 @@ def change_findings(settings, item, accepted, seen, now):
     A change to a watched contract's code or queued update is a contract
     upgrade: its finding carries a resume_at. An owner change is not an
     upgrade, and its hold stays until an operator clears it.
+
+    A pool's change names that pool alone (exit_pool). A router change sets
+    exit_all_pools, which leaves every pool the account holds LP in. Returns
+    None for a change to a pool that is not exposed (no LP, and not the trade
+    pool): the caller accepts the new value without a finding.
     """
     detail = f"{item}: {accepted!r} -> {seen!r}"
     if item.startswith("contract:"):
         _, cid, part = item.split(":", 2)
         role = dict(settings.contracts).get(cid)
+        if role == ROLE_POOL and not settings.exposed(cid):
+            return None
         level = ROLE_LEVEL.get(role, STOP)
-        pools = (cid,) if role == ROLE_POOL else settings.pools if role == ROLE_ROUTER else ()
+        pools = (cid,) if role == ROLE_POOL else ()
         what = {"code": "code changed", "owner": "owner changed",
                 "pending": "update queued or withdrawn"}[part]
         resume_at = upgrade_resume_at(part, seen, now) if part in UPGRADE_PARTS else ""
         return Finding(level, f"{role} contract {what}", detail, pools=pools, resume_at=resume_at)
     if item == "node:consensus":
-        return Finding(FULL_EXIT, "Magi consensus change or proposal", detail,
-                       pools=settings.pools, paid_exit=True)
+        return Finding(FULL_EXIT, "Magi consensus change or proposal", detail, paid_exit=True)
     if item.startswith("address:"):
         return Finding(STOP, "withdrawal address changed in config (possible fraud); "
                              "not used until an operator accepts it", detail)
@@ -977,6 +1045,106 @@ def read_pool(magi, pool_id, account):
         "total_lp": _hex_big(state.get("tlp")),
         "lp": _hex_big(state.get(lp_key)),
     }
+
+
+def is_pool(pos):
+    """True when a read_pool() result comes from a dex pool: the contract names both assets."""
+    return bool(pos.get("asset0")) and bool(pos.get("asset1"))
+
+
+# --- pool discovery ------------------------------------------------------------------
+def deposit_pools(records, settings):
+    """{pool_id: trx_id} for the pools the account deposited into, from account_transactions().
+
+    Two kinds of call put liquidity in a pool:
+    - a router `execute` call with payload type "deposit". The payload names
+      only the asset pair, so the pool is the contract that the ledger pays,
+      other than the router;
+    - a direct `add_liquidity` call. The pool is the called contract.
+
+    Only CONFIRMED transactions count. The LasseCash core and token and the
+    router are never pools here, so the core pool's liquidity stays in place
+    (ruling of 2026-12-21). trx_id is the earliest deposit seen.
+    """
+    never = settings.never_exit
+    found = {}
+    for record in sorted(records, key=lambda r: (r.get("height") or 0, r.get("trx_id") or "")):
+        if record.get("status") != "CONFIRMED":
+            continue
+        pools = []
+        for contract_id, action, payload in record.get("calls") or []:
+            if action == "add_liquidity":
+                pools.append(contract_id)
+            elif action == "execute" and contract_id == settings.router_id:
+                try:
+                    kind = json.loads(payload or "{}").get("type")
+                except (TypeError, ValueError, AttributeError):
+                    kind = None
+                if kind == "deposit":
+                    pools += [to.split(":", 1)[1] for to in record.get("ledger_to") or []
+                              if to.startswith("contract:")]
+        for pool_id in pools:
+            if pool_id and pool_id not in never:
+                found.setdefault(pool_id, record.get("trx_id"))
+    return found
+
+
+def next_scan_block(records, from_block):
+    """The Hive block the next scan starts from.
+
+    A transaction that is not final yet may still add a deposit, so the
+    cursor stays at the oldest such transaction. Otherwise it moves to the
+    newest block seen. The scan includes its start block, so the newest block
+    is read twice; a deposit found twice changes nothing.
+    """
+    open_heights = [r["height"] for r in records
+                    if r.get("status") not in FINAL_TX_STATUSES and r.get("height")]
+    if open_heights:
+        return min(open_heights)
+    return max([from_block] + [r["height"] for r in records if r.get("height")])
+
+
+def discover_pools(magi, settings, scan):
+    """Scan the account's new transactions for deposits. Returns ({pool_id: trx_id}, scan state).
+
+    scan is the stored cursor, {"block", "failing"}, or None before the first
+    scan (which reads the whole history). A failed read finds nothing new:
+    the check goes on with the pools already in magi_positions, and the cursor
+    stays. ALERT: prints when the scan starts to fail, not on every cycle
+    while it keeps failing, because a failing scan hides only pools that
+    are new.
+    """
+    scan = scan or {"block": 0, "failing": False}
+    try:
+        records = magi.account_transactions(settings.account, int(scan.get("block") or 0))
+    except MagiError as exc:
+        if not scan.get("failing"):
+            print(f"ALERT: Magi pool discovery failed; tracking only the pools already known "
+                  f"until it recovers: {exc}")
+        else:
+            print(f"{LOG}: pool discovery still failing: {exc}")
+        return {}, {**scan, "failing": True}
+    if scan.get("failing"):
+        print(f"{LOG}: pool discovery recovered")
+    found = deposit_pools(records, settings)
+    return found, {"block": next_scan_block(records, int(scan.get("block") or 0)),
+                   "failing": False}
+
+
+def tracked_pools(settings, stored, found):
+    """{pool_id: source} for every pool the check reads this cycle.
+
+    stored: the pools already in magi_positions. found: pools new deposits
+    named. The trade pool and the config pools come first. Contracts with
+    another role (the LasseCash core and token, the router) are never pools.
+    """
+    pools = {settings.trade_pool: SOURCE_TRADE_POOL}
+    for pool_id in settings.pools:
+        pools.setdefault(pool_id, SOURCE_CONFIG)
+    for pool_id in list(stored) + list(found):
+        pools.setdefault(pool_id, SOURCE_DEPOSIT)
+    never = settings.never_exit
+    return {pid: source for pid, source in pools.items() if pid and pid not in never}
 
 
 def price_moved_pct(before, now):
@@ -1044,14 +1212,21 @@ def bridge_out_body(asset, amount, address):
                       f"needs manual withdrawal")
 
 
-def exit_pools(decision, settings):
-    """The pools this decision empties."""
+def exit_pools(decision, positions, settings):
+    """The pools this decision empties, as a hierarchy.
+
+    exit_pool empties the pools that its findings name: the pools whose own
+    contract changed. exit_all_pools and full_exit empty every pool read
+    this cycle (positions), which is every pool the check tracks. The
+    planner skips a pool with no LP. A contract in settings.never_exit (the
+    LasseCash core pool among them) is never a target.
+    """
     if decision.level < EXIT_POOL:
         return set()
     targets = set(decision.pools)
-    if decision.level >= EXIT_ALTERA:
-        targets |= set(settings.pools)
-    return targets
+    if decision.level >= EXIT_ALL_POOLS:
+        targets |= set(positions or {})
+    return targets - settings.never_exit
 
 
 def refused_removals(magi, settings, decision):
@@ -1061,8 +1236,9 @@ def refused_removals(magi, settings, decision):
     skipped this cycle, and the withdrawals still go out.
     """
     refused = {}
-    for pool_id in sorted(exit_pools(decision, settings)):
-        pos = (getattr(decision, "positions", None) or {}).get(pool_id)
+    positions = getattr(decision, "positions", None) or {}
+    for pool_id in sorted(exit_pools(decision, positions, settings)):
+        pos = positions.get(pool_id)
         if not pos or pos["lp"] <= 0:
             continue
         call = remove_liquidity_call(pool_id, pos["lp"], settings.account)
@@ -1080,8 +1256,10 @@ def plan_exits(decision, positions, previous, balances, bridged, settings, live_
                refused=None):
     """The exit steps for this cycle's decision. Pure: reads nothing, signs nothing.
 
-    positions: {pool_id: read_pool()} for pools with liquidity; previous: the
-    same from the last cycle; balances: {"hbd", "hive"} in milli; bridged:
+    positions: {pool_id: read_pool()} for every tracked pool; previous: the
+    same from the last cycle (a pool with no earlier reading is skipped for
+    one cycle, because the price guard has nothing to compare with);
+    balances: {"hbd", "hive"} in milli; bridged:
     [(asset, balance, value_milli or None, address, fee_milli or None)].
     live_status is SHADOW with act off, PENDING with it on. refused:
     {pool_id: reason} for removals whose dry run Magi refused this cycle.
@@ -1093,11 +1271,17 @@ def plan_exits(decision, positions, previous, balances, bridged, settings, live_
     """
     steps = []
     refused = refused or {}
-    for pool_id in sorted(exit_pools(decision, settings)):
+    for pool_id in sorted(exit_pools(decision, positions, settings)):
         pos = positions.get(pool_id)
         if not pos or pos["lp"] <= 0:
             continue
-        moved = price_moved_pct((previous or {}).get(pool_id), pos)
+        before = (previous or {}).get(pool_id)
+        if not before:
+            steps.append(ExitStep(STEP_REMOVE, pool_id, str(pos["lp"]), SKIPPED,
+                                  "no earlier reading of this pool's price; remove_liquidity "
+                                  "has no minimum out, retrying next cycle"))
+            continue
+        moved = price_moved_pct(before, pos)
         if moved > settings.price_move_guard_pct:
             steps.append(ExitStep(STEP_REMOVE, pool_id, str(pos["lp"]), SKIPPED,
                                   f"pool price moved {moved:.1f}% since last cycle; "
@@ -1181,8 +1365,8 @@ def accept_all(conn, now):
     """Operator: make every value last seen the accepted baseline. The hold is not touched."""
     return conn.exec_driver_sql(
         "UPDATE magi_watch SET accepted_value = seen_value, accepted_at = %s "
-        "WHERE item <> %s AND seen_value IS NOT NULL",
-        (now, HOLD_ITEM),
+        "WHERE item NOT LIKE %s AND seen_value IS NOT NULL",
+        (now, STATE_PREFIX + "%"),
     ).rowcount
 
 
@@ -1203,6 +1387,27 @@ def save_hold(conn, decision, now):
             seen_at = VALUES(seen_at)
         """,
         (HOLD_ITEM, value, value, now, now, now),
+    )
+
+
+def load_scan(conn):
+    """The pool discovery cursor, or None before the first scan."""
+    row = conn.exec_driver_sql(
+        "SELECT accepted_value FROM magi_watch WHERE item = %s", (SCAN_ITEM,)).fetchone()
+    return json.loads(row[0]) if row and row[0] else None
+
+
+def save_scan(conn, scan, now):
+    """Store the cursor. seen_value stays NULL, so --accept-baseline never touches it."""
+    value = json.dumps(scan)
+    conn.exec_driver_sql(
+        """
+        INSERT INTO magi_watch (item, accepted_value, seen_value, accepted_at, seen_at, changed_at)
+        VALUES (%s, %s, NULL, %s, NULL, %s)
+        ON DUPLICATE KEY UPDATE accepted_value = VALUES(accepted_value),
+            accepted_at = VALUES(accepted_at)
+        """,
+        (SCAN_ITEM, value, now, now),
     )
 
 
@@ -1266,18 +1471,26 @@ def save_review(conn, record, findings, now):
     )
 
 
-def save_position(conn, account, pos, now):
+def save_position(conn, account, pos, now, source=None, first_tx=None):
+    """Record one pool's reading. The row is the pool's entry in the registry of tracked pools.
+
+    source, first_tx and discovered_at are written when the row is new and
+    kept after: they say why the check tracks the pool.
+    """
     conn.exec_driver_sql(
         """
         INSERT INTO magi_positions (pool_id, account, asset0, asset1, reserve0, reserve1,
-            total_lp, lp, seen_at)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            total_lp, lp, seen_at, source, first_tx, discovered_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON DUPLICATE KEY UPDATE asset0 = VALUES(asset0), asset1 = VALUES(asset1),
             reserve0 = VALUES(reserve0), reserve1 = VALUES(reserve1),
-            total_lp = VALUES(total_lp), lp = VALUES(lp), seen_at = VALUES(seen_at)
+            total_lp = VALUES(total_lp), lp = VALUES(lp), seen_at = VALUES(seen_at),
+            source = COALESCE(source, VALUES(source)),
+            first_tx = COALESCE(first_tx, VALUES(first_tx)),
+            discovered_at = COALESCE(discovered_at, VALUES(discovered_at))
         """,
         (pos["pool_id"], account, pos["asset0"], pos["asset1"], str(pos["reserve0"]),
-         str(pos["reserve1"]), str(pos["total_lp"]), str(pos["lp"]), now),
+         str(pos["reserve1"]), str(pos["total_lp"]), str(pos["lp"]), now, source, first_tx, now),
     )
 
 
@@ -1365,18 +1578,38 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
     A contract upgrade becomes the accepted baseline at once: its hold carries
     the resume time, and a later upgrade is a new finding that can only move
     that time later.
-    """
-    observed, findings = observe(magi, settings, get)
-    positions, balances = {}, {"hbd": 0, "hive": 0}
-    for pool_id in settings.pools:
-        positions[pool_id] = read_pool(magi, pool_id, settings.account)
-    balances = magi.account_balances(settings.account)
 
+    The pools come from magi_positions, the config and the deposits that
+    discover_pools() finds. The check reads and watches every tracked pool,
+    but a change to a pool raises the level only when the pool is exposed:
+    the account holds LP in it, or it is the trade pool. A change to another
+    pool becomes the baseline without a finding, so the baseline is current
+    if the account deposits there again.
+    """
     with db2.engine.begin() as conn:
         watch = load_watch(conn)
         hold = load_hold(conn)
         previous = load_positions(conn, settings.account)
-    first_run = not any(item != HOLD_ITEM for item in watch)
+        scan = load_scan(conn)
+
+    found, scan = discover_pools(magi, settings, scan)
+    sources = tracked_pools(settings, previous, found)
+    positions = {}
+    for pool_id, source in sources.items():
+        pos = read_pool(magi, pool_id, settings.account)
+        if source == SOURCE_DEPOSIT and pool_id not in previous and not is_pool(pos):
+            print(f"{LOG}: {pool_id} took a deposit but is not a dex pool; not tracked")
+            continue
+        positions[pool_id] = pos
+    exposed = {pid for pid, pos in positions.items() if pos["lp"] > 0} | {settings.trade_pool}
+    settings = settings.with_pools(positions, exposed)
+    print(f"{LOG}: tracking {len(positions)} pools, LP in "
+          f"{sum(1 for pos in positions.values() if pos['lp'] > 0)}")
+
+    observed, findings = observe(magi, settings, get)
+    balances = magi.account_balances(settings.account)
+
+    first_run = not any(not item.startswith(STATE_PREFIX) for item in watch)
     expired = hold_expired(hold, now)
     if expired:
         print(f"{LOG}: the contract-upgrade hold ended at {hold['resume_at']}; "
@@ -1409,6 +1642,11 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
                     accept_now.append((item, seen))
                 continue
             finding = change_findings(settings, item, accepted, seen, now)
+            if finding is None:
+                print(f"{LOG}: {item} changed on a pool with no LP of the account; "
+                      f"accepted as baseline")
+                accept_now.append((item, seen))
+                continue
             findings.append(finding)
             if finding.resume_at:
                 accept_now.append((item, seen))
@@ -1422,8 +1660,10 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
             save_seen(conn, item, value, now, accept=first_run)
         for item, value in accept_now:
             accept_item(conn, item, value, now)
-        for pos in positions.values():
-            save_position(conn, settings.account, pos, now)
+        for pool_id, pos in positions.items():
+            save_position(conn, settings.account, pos, now, source=sources[pool_id],
+                          first_tx=found.get(pool_id))
+        save_scan(conn, scan, now)
         if expired and not expire_hold(conn, now):
             # An operator made the hold manual after this cycle read it.
             decision = most_serious(findings, load_hold(conn))

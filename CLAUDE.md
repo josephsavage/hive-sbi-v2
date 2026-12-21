@@ -145,9 +145,14 @@ Production runs these in order each cycle (see `sbirunner.sh`):
     check (`hivesbi/magi_safety.py`, block `magi_safety`, risk check in
     `magi_risk_assessment`, key from `ANTHROPIC_API_KEY`): it pauses, stops, or
     pulls liquidity and leaves Magi when watched contracts, the node release or
-    consensus change; exits sign only with `magi_safety.act`. Tables:
-    `sql/20261216_magi_safety.sql`. A contract-upgrade stop ends 24 hours after the
-    upgrade lands; every other stop or exit stays until an operator clears it.
+    consensus change; exits sign only with `magi_safety.act`. A change to one pool's
+    contract empties that pool (`exit_pool`); a router or contract-execution change
+    empties every pool the account holds LP in (`exit_all_pools`). The check finds
+    those pools from the account's own Magi deposits and keeps them in
+    `magi_positions`; it never exits the LasseCash core pool. Tables:
+    `sql/20261216_magi_safety.sql`, `sql/20261221_magi_pool_registry.sql`. A
+    contract-upgrade stop ends 24 hours after the upgrade lands; every other
+    stop or exit stays until an operator clears it.
     Operator: `--accept-baseline`, `--clear-stop`, `--disable-trading`. Runs only
     from the runner, one instance at a time (`lassecash-single-instance.md`).
     Settings, trip conditions and outcomes: [docs/magi_ops.md](docs/magi_ops.md).

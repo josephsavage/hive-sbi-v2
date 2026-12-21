@@ -369,6 +369,49 @@ class MagiClient:
                 return calls
         raise MagiError(f"findTransaction listing exceeded {max_pages} pages")
 
+    def account_transactions(self, account, from_block, page_size=100, max_pages=200):
+        """Return the account's Magi transactions since Hive block `from_block`.
+
+        Each item is {"trx_id", "height", "status", "calls", "ledger_to"}.
+        calls lists (contract_id, action, payload) for each call op; ledger_to
+        lists the `to` address of each ledger event. findTransaction lists
+        newest first in pages, so a transaction that arrives between two pages
+        can repeat: the result is deduped by trx_id. max_pages stops a runaway
+        listing with a MagiError. The query shape was checked against
+        api.okinoko.io on 2026-12-21.
+        """
+        records, seen = [], set()
+        for page in range(max_pages):
+            data = self.query(
+                "query($a: String!, $f: Uint64!, $o: Int!, $l: Int!) "
+                "{ findTransaction(filterOptions: "
+                "{byAccount: $a, fromBlock: $f, offset: $o, limit: $l}) "
+                "{ id anchr_height status ops { type data } ledger { to } } }",
+                {"a": qualify(account), "f": from_block, "o": page * page_size, "l": page_size},
+            )
+            rows = data.get("findTransaction") or []
+            for row in rows:
+                if row.get("id") in seen:
+                    continue
+                seen.add(row.get("id"))
+                height = row.get("anchr_height")
+                calls = []
+                for op in row.get("ops") or []:
+                    call = op.get("data") or {}
+                    if op.get("type") == "call":
+                        calls.append((call.get("contract_id"), call.get("action"),
+                                      call.get("payload")))
+                records.append({
+                    "trx_id": row.get("id"),
+                    "height": int(height) if height not in (None, "") else None,
+                    "status": row.get("status"),
+                    "calls": calls,
+                    "ledger_to": [e.get("to") for e in row.get("ledger") or [] if e.get("to")],
+                })
+            if len(rows) < page_size:
+                return records
+        raise MagiError(f"findTransaction listing exceeded {max_pages} pages")
+
     # --- safety-check reads (hivesbi/magi_safety.py) -----------------------------
     # Query shapes from go-vsc-node modules/gql/schema.graphql at commit 8fdaff4
     # (2026-12-12). They were not checked against a live node when written.

@@ -182,6 +182,40 @@ hold the resume time and the `--disable-trading` and `--clear-stop` commands.
 A pause prints no `ALERT:` line. `journalctl ... | grep ALERT` shows every held
 stop and exit level.
 
+### Tracked pools and the exit hierarchy (ruling of 2026-12-21)
+
+On 2026-12-21 a queued router upgrade set the old `exit_altera` level. That
+level emptied only the pools in `magi_safety.pools`, which listed the Altera
+pool alone. The account held LP in seven pools, because the operator adds
+liquidity through the router. The check did not watch the other six pools,
+and the router exit would have left them in place.
+
+- **The pools come from the chain.** Each cycle the check reads the account's
+  new Magi transactions (`findTransaction` by account, from a cursor in the
+  `magi_watch` row `state:pool_scan`). A router `deposit` names the pool
+  through the ledger. A direct `add_liquidity` names it as the called
+  contract. Every pool found, the trade pool and any `magi_safety.pools` entry
+  become rows in `magi_positions`, which is now the registry of tracked pools
+  (new columns `source`, `first_tx`, `discovered_at`). When the transaction
+  read fails, the check prints `ALERT: Magi pool discovery failed` once and
+  goes on with the stored pools.
+- **The exits are a hierarchy.** A change to one pool's contract empties that
+  pool (`exit_pool`). A change that reaches every pool (the router, contract
+  execution in a node release, an unreadable release) empties every tracked
+  pool with LP. That level is renamed `exit_all_pools`. Its stored number is
+  unchanged, so a hold saved before the rename keeps its meaning. The
+  `risk_paths` key `exit_altera` still reads as `exit_all_pools`.
+- **The LasseCash core pool is never exited.** Its liquidity rewards are
+  time-weighted. A change to the core contract stops trading only. An id of
+  the core, its token or the router in `magi_safety.pools` is ignored.
+- **A change to a pool without LP is not a finding.** The check still watches
+  the pool and takes the new value as baseline. The trade pool is the
+  exception: a change to it stops trading even without LP.
+- **A pool read for the first time waits one cycle before its removal,** so
+  the price guard has an earlier reading to compare with.
+- `magi_safety.pools` is now `[]` in `config.example.json`. It only adds
+  pools.
+
 ### Switches, schema and operation
 
 - The job runs when `lassecash_arb.enabled` or `magi_safety.enabled` is on;
@@ -197,18 +231,22 @@ stop and exit level.
   `constraints-prod.txt`, and imported only when the check runs.
 - New tables `magi_watch`, `magi_risk_review`, `magi_positions` and
   `magi_exit_log` (`sql/20261216_magi_safety.sql`, `sql/sbi.sql`, the docker
-  init schema).
+  init schema). `sql/20261221_magi_pool_registry.sql` adds the registry
+  columns to `magi_positions`.
 - `python3 hsbi_lassecash_arb.py --accept-baseline` accepts every value last
   seen; `--clear-stop` lifts a held stop or exit; `--disable-trading` holds a
   stop that only `--clear-stop` lifts.
 - `hivesbi/magi.py` gains `node_info`, `find_contract`,
-  `pending_contract_updates` and `account_balances`.
+  `pending_contract_updates`, `account_balances` and `account_transactions`.
 
 ### Not yet known
 
 - The node GraphQL fields and the `remove_liquidity` and `vsc.withdraw`
   payloads come from go-vsc-node 8fdaff4 and dex-contracts source; no live node
-  could be queried while this was built.
+  could be queried while this was built. On 2026-12-21 a read-only check
+  against `api.okinoko.io` confirmed the `findTransaction` by-account shape,
+  and Magi's dry run accepted `remove_liquidity` for the account's whole LP
+  in each of the seven pools. The `vsc.withdraw` payload is still unverified.
 - If the runner stops completely, nothing alerts: the check only runs inside it.
 - A Claude API outage during a release on a risk file stops trading until an
   operator clears it.

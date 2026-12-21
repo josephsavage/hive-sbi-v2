@@ -21,6 +21,12 @@ On 2026-12-18, during the PR #143 review (question Q1), the lead developer ruled
 
 On 2026-12-21, during the second PR #143 review (question Q2), the lead developer ruled that the job prints an `ALERT:` line every cycle while the level is stop or above (a held stop, a contract-upgrade hold, or an exit level; `level_alert`), and one for each live exit row that ends FAILED. The operator reads the journal, and `journalctl ... | grep ALERT` must show these states.
 
+On 2026-12-21, after a router upgrade tripped the old `exit_altera` level, the lead developer ruled on which pools an exit empties:
+
+- **The pool exits are a hierarchy.** A contract upgrade on one pool is the lowest withdrawal trigger: it empties that pool only (`exit_pool`). A change that affects every pool, such as the router contract or contract execution in a node release, empties every pool the account holds LP in. The level is renamed `exit_all_pools` (it was `exit_altera`; the stored number, 4, is unchanged).
+- **The pools come from the chain, not a config list.** The check reads the account's own Magi deposits (router `deposit` calls and direct `add_liquidity` calls) and keeps every pool in `magi_positions` as a registry it can fall back on. On that day the account held LP in seven pools while config listed one.
+- **Never exit the LasseCash core pool.** Its liquidity rewards are time-weighted, and a fast exit would hurt them severely. The LasseCash Altera pool is exited when it is affected.
+
 **Why:** "flee to safety when risk profile is higher, but without paying too high a fee cost or crashing the pools/markets", and "we do want to be cost aware and have a high risk threshold before auto withdrawal".
 
 **How to apply:** keep every switch (`magi_safety.enabled`, `magi_safety.act`, `magi_risk_assessment.enabled`) off in `config.example.json`. A first live exit needs the lead developer's yes. Never add a code path in which a verdict lowers the level; the only automatic way down is `hold_expired`, for a hold made only of contract upgrades; `tests/test_magi_safety.py` checks every verdict against every level. The BTC, ETH and USDC bridge-out calls were not verified from source, so those steps only alert ("needs manual withdrawal") until someone verifies the format. See [[lassecash-arb-sizing-rulings]].

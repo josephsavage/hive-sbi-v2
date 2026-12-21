@@ -76,7 +76,7 @@
   "magi_safety": {
     "enabled": false,
     "act": false,
-    "pools": ["vsc1BrBFAwZ3Mr8L4ijRqT9RPEPvhK9FWDaYSr"],
+    "pools": [],
     "min_nodes": 2,
     "node_repo": "vsc-eco/go-vsc-node",
     "deployment_compose_url": "",
