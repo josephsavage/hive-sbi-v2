@@ -134,6 +134,22 @@ Production runs these in order each cycle (see `sbirunner.sh`):
     `lassecash.broadcast`. `--backfill` seeds the 30-day weight baseline once, at deploy
 11. `hsbi_stream_post_comment.py` — stream new posts/comments into the queue
 12. `hsbi_manage_accrual.py` — track fleet mana and scale rshares-per-cycle
+13. `hsbi_lassecash_arb.py` — LASSECASH arbitrage between the LasseCash core pool
+    and the Altera pool on Magi: settle earlier trips into `lassecash_arb_log`
+    (intent against outcome, failed legs, front-run flags), then make at most one
+    round trip from `sbi-tokens` (1% average slippage per leg, 0.001 HBD floor,
+    never below 100 HBD on Magi). Off unless `config.json` `lassecash_arb.enabled`
+    or `magi_safety.enabled` (`lassecash_arb.enabled` gates only the trades); trading
+    signs only with `lassecash_arb.broadcast`, which also needs `magi_safety.enabled`.
+    Table: `sql/20261216_lassecash_arb.sql`. Each run starts with the Magi safety
+    check (`hivesbi/magi_safety.py`, block `magi_safety`, risk check in
+    `magi_risk_assessment`, key from `ANTHROPIC_API_KEY`): it pauses, stops, or
+    pulls liquidity and leaves Magi when watched contracts, the node release or
+    consensus change; exits sign only with `magi_safety.act`. Tables:
+    `sql/20261216_magi_safety.sql`. A contract-upgrade stop ends 24 hours after the
+    upgrade lands; every other stop or exit stays until an operator clears it.
+    Operator: `--accept-baseline`, `--clear-stop`, `--disable-trading`. Runs only
+    from the runner, one instance at a time (`lassecash-single-instance.md`).
 
 `hsbi_update_curation_rshares.py` and `hsbi_reset_rshares.py` exist but are
 **disabled** in the runner. The blacklist job runs separately on a daily systemd
@@ -145,7 +161,11 @@ and this list together.
 Scripts that **vote, transfer, claim rewards, issue tokens, or sign any
 blockchain operation are live** (`hsbi_upvote_post_comment.py`, `hsbi_transfer.py`,
 `hsbi_claim_rewards.py`, `hsbi_token_snapshot.py`, `hsbi_lassecash_vote.py` when
-`lassecash.broadcast` is on, anything using `make_hive` with keys, and
+`lassecash.broadcast` is on, `hsbi_lassecash_arb.py` when `lassecash_arb.broadcast`
+is on (it signs with the `sbi-tokens` ACTIVE key and spends HBD) or when
+`magi_safety.act` is on (it withdraws pool liquidity and sends HBD and HIVE from
+Magi back to Hive with the same key), anything using
+`make_hive` with keys, and
 `hivesbi/issue.py`). **Never put production Hive keys in a local
 `config.json`**, and assume an unfamiliar `hsbi_*` script can broadcast unless
 proven otherwise. Token issuance goes through `hivesbi/issue.py` (`TokenIssuer`,

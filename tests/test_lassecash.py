@@ -285,6 +285,22 @@ class FindBroadcastTests(unittest.TestCase):
             self.find([self.op(-11)], head_minutes=16, blocks_behind=20)
         self.assertIsNone(self.find([self.op(-11)], head_minutes=16))
 
+    def test_both_lassecash_jobs_share_one_history_proof(self):
+        # The vote job and the arbitrage job must fail or keep a write-ahead
+        # row on the same grounds, so neither keeps its own copy (PR #143 F4).
+        import hsbi_lassecash_arb as arb_job
+
+        for name in ("HistoryNotCovered", "find_in_history"):
+            self.assertIs(getattr(job, name), getattr(lc, name))
+            self.assertIs(getattr(arb_job, name), getattr(lc, name))
+        self.assertIs(arb_job.tx_expired, lc.tx_expired)
+
+    def test_chain_time_reads_hive_strings_and_datetimes(self):
+        naive = datetime(2026, 10, 24, 15, 0)
+        self.assertEqual(lc.chain_time("2026-10-24T15:00:00"), naive)
+        self.assertEqual(lc.chain_time("2026-10-24T15:00:00Z"), naive)
+        self.assertEqual(lc.chain_time(naive.replace(tzinfo=timezone.utc)), naive)
+
 
 class WeightTests(unittest.TestCase):
     def test_budgets_match_meter_regeneration(self):
@@ -527,6 +543,17 @@ class MagiClientTests(unittest.TestCase):
         self.assertEqual(client.transaction_verdict("t2"), ("FAILED", "not enough vote power"))
         self.assertEqual(client.transaction_verdict("t3"), (None, None))
 
+    def test_transaction_verdict_joins_every_refusal(self):
+        post = FakeTransport({"a": [
+            {"data": {"findTransaction": [{"status": "FAILED", "output": [{"id": "c1"}]}]}},
+            {"data": {"getDagByCID": json.dumps({"results": [{"errMsg": "first"},
+                                                             {"err": "second"}]})}},
+            {"data": {"findTransaction": [{"status": "FAILED", "output": []}]}},
+        ]})
+        client = MagiClient(nodes=["a"], post=post)
+        self.assertEqual(client.transaction_verdict("t1"), ("FAILED", "first; second"))
+        self.assertEqual(client.transaction_verdict("t2"), ("FAILED", None))
+
     def test_contract_vote_calls_keeps_votes_and_pages(self):
         def record(trx, action, payload):
             return {"id": trx, "anchr_ts": "2026-10-23T16:53:33", "status": "CONFIRMED",
@@ -540,6 +567,7 @@ class MagiClientTests(unittest.TestCase):
         calls = MagiClient(nodes=["a"], post=post).contract_vote_calls(CONTRACT, 500, page_size=2)
         self.assertEqual([(c["trx_id"], c["author"], c["permlink"], c["weight"]) for c in calls],
                          [("t1", "hive:a", "p1", "5"), ("t3", "hive:b", "p2", "100")])
+        self.assertEqual(calls[0]["timestamp"], "2026-10-23T16:53:33")
         self.assertEqual([c[1]["variables"]["o"] for c in post.calls], [0, 2])
         self.assertEqual(post.calls[0][1]["variables"]["f"], 500)
 

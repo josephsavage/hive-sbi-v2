@@ -7,6 +7,9 @@ Type=simple
 User=root
 Group=root
 WorkingDirectory=/root/steembasicincome
+# Optional: ANTHROPIC_API_KEY for the Magi risk check (magi_risk_assessment).
+# Root-only file (chmod 600); the leading - means the runner starts without it.
+EnvironmentFile=-/etc/hive-sbi/anthropic.env
 ExecStart=/root/steembasicincome/sbirunner.sh
 SyslogIdentifier=sbirunner
 StandardOutput=syslog

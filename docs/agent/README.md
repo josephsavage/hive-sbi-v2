@@ -13,11 +13,15 @@ CLAUDE.md points here. This directory holds working knowledge that the code, CHA
 - [L-cash: Hive-voted posts first](memory/lassecash-hive-voted-priority.md): the 2026-10-25 ruling that orders the L-cash candidate queue.
 - [L-cash: RC capacity is operator-managed](memory/lassecash-rc-capacity-operator-managed.md): `sbi-tokens` RC is shared with manual Magi calls; the operator adds HBD, and the job keeps no reserve.
 - [L-cash: 30-day volume and weight thresholds](memory/lassecash-30-day-volume.md): why weights stay 100 up to 42 viral or 10 deep votes, and when to revisit the weight and the backfill cap.
-- [L-cash: one instance at a time](memory/lassecash-single-instance.md): the 2026-10-27 ruling that the vote job runs only from `sbirunner.sh`, and why its write-ahead depends on that.
+- [L-cash: one instance at a time](memory/lassecash-single-instance.md): the 2026-10-27 and 2026-12-18 rulings that the vote job and the arbitrage job run only from `sbirunner.sh`, and why their write-aheads depend on that.
 - [Live jobs: ALERT on a stuck write-ahead row](memory/live-job-stuck-row-alert.md): the 2026-10-27 ruling that a live job prints `ALERT:` for a row stuck past its age.
 - [Issuance: pre-broadcast error classification](memory/pre-broadcast-error-classification.md): the 2026-12-02 ruling that only a transient lookup error fails an issuance row; a permanent one stays PENDING and alerts.
 - [L-cash: settled rows are terminal](memory/lassecash-settled-rows-are-terminal.md): the 2026-11-19 rulings that the job never retries a FAILED vote and never reclassifies an IGNORED post.
 - [L-cash: payout and claim lifecycle](memory/lassecash-claim-lifecycle.md): the contract's `payout`/`claim_curation` facts, and the 2026-10-27 ruling that a follow-up PR adds them without `settle_pending`.
+- [LASSECASH arbitrage: sizing rulings](memory/lassecash-arb-sizing-rulings.md): the 2026-12-16 rulings on the 1% average slippage cap, the 0.001 HBD floor, one trip per cycle and the 100 HBD reserve.
+- [LASSECASH arbitrage: outcome log](memory/lassecash-arb-outcome-log.md): the 2026-12-16 rulings that the log compares intent with outcome and flags front runs, and that a failed leg does not pause trading; the 2026-12-21 ruling that a trip with no Magi verdict is CONFIRMED only when its balance change matches the intent within tolerance.
+- [Magi safety check: rulings](memory/magi-safety-rulings.md): the 2026-12-16 rulings on checking Magi every cycle, the risk check that may only add safety, free pool pulls on any risk sign, and the 100 HBD bar for leaving Magi with a bridge fee; the 2026-12-18 ruling that a contract-upgrade stop ends 24 hours after the upgrade lands, while a consensus upgrade or a risk-list release stays stopped until an operator clears it; the 2026-12-21 ruling that held stop and exit levels and FAILED live exits print `ALERT:` every cycle.
+- [Reuse helpers, do not copy them](memory/reuse-helpers-not-copies.md): the 2026-12-21 ruling that a second job imports an existing helper from `hivesbi/`, and that an overlapping `MagiClient` read is built on the general one.
 
 ## Rules
 
