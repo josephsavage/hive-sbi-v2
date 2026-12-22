@@ -14,6 +14,8 @@ The lead developer (josephsavage) ruled on 2026-12-21, during the PR #144 review
 - **A row that never reached the chain cannot settle from history.** A transaction that never broadcast, or that the nodes rejected, never appears in chain history.
 - **Fail the rows that later rows prove unsettled.** When later rows settle, an earlier row that failed to settle moves to FAILED. It does not stay PENDING, because a PENDING row blocks every later attempt for its intent (for issuance, its recipient and rationale).
 
+**Exceptions (rulings of 2026-12-22):** votes and reward claims need no write-ahead row. An issuance row that matches chain history ambiguously stays PENDING, because it may have landed. See [[money-safety-alignment-rulings]].
+
 **Why:** a PENDING row that can never settle blocks future issuance with no end.
 
 **Supersedes in part:**

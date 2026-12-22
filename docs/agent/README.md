@@ -4,6 +4,8 @@ CLAUDE.md points here. This directory holds working knowledge that the code, CHA
 
 - [money-safety.md](money-safety.md) is the standard for code that signs or broadcasts, moves funds or shares, or runs in `sbirunner.sh`: write-ahead rows, dry runs, crash recovery, `ALERT:` checks, rule changes gated by block, and the debugging loop.
 - [../magi_ops.md](../magi_ops.md) is the operator page for the Magi and LasseCash settings: what each setting controls, the trip conditions, and what the jobs do on chain under each value.
+- [../replay_memos.md](../replay_memos.md) is the operator page for `hsbi_replay.py`, the only script that anyone runs by hand: how to correct a row in `transaction_memo` and process it again.
+- [../Pending_Items.md](../Pending_Items.md) lists work that the lead developer deferred, with what starts each item.
 - [tests.md](tests.md) is the test index. It has one row per test file: what the file covers, and whether it needs MariaDB.
 - [memory/](memory/) is the project memory. It has one file per project fact: a design invariant, a measured volume, or an environment quirk. Each file states why the fact matters and how to apply it.
 
@@ -19,6 +21,7 @@ CLAUDE.md points here. This directory holds working knowledge that the code, CHA
 - [Live jobs: ALERT on a stuck write-ahead row](memory/live-job-stuck-row-alert.md): the 2026-10-27 ruling that a live job prints `ALERT:` for a row stuck past its age.
 - [Issuance: pre-broadcast error classification](memory/pre-broadcast-error-classification.md): the 2026-12-02 ruling that only a transient lookup error fails an issuance row; a permanent one stays PENDING and alerts.
 - [Write-ahead rows: one per attempt, settle or fail](memory/write-ahead-attempt-rows-and-settlement.md): the 2026-12-21 rulings that each broadcast attempt gets a new row, that a job makes a reasonable effort to settle every PENDING row from chain history, and that an unsettled row moves to FAILED once later rows settle; supersedes parts of the stuck-row and pre-broadcast rulings.
+- [Money-safety spec: rulings](memory/money-safety-alignment-rulings.md): the 2026-12-22 rulings that no HBD transfer is an enrollment, that an operator pays large refunds by hand, that votes and reward claims need no write-ahead row, that automatic refund and Unit Conversion retries need a proven failure, that an ambiguous issuance stays PENDING, and that only `hsbi_replay.py` is run by hand.
 - [L-cash: settled rows are terminal](memory/lassecash-settled-rows-are-terminal.md): the 2026-11-19 rulings that the job never retries a FAILED vote and never reclassifies an IGNORED post.
 - [L-cash: payout and claim lifecycle](memory/lassecash-claim-lifecycle.md): the contract's `payout`/`claim_curation` facts, and the 2026-10-27 ruling that a follow-up PR adds them without `settle_pending`.
 - [LASSECASH arbitrage: sizing rulings](memory/lassecash-arb-sizing-rulings.md): the 2026-12-16 rulings on the 1% average slippage cap, the 0.001 HBD floor, one trip per cycle and the 100 HBD reserve.

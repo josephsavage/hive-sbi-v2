@@ -28,6 +28,10 @@ spec brings the existing jobs into line with this file.
   `lassecash_arb_log`, exit rows in `magi_exit_log`) work today. Never add a
   broadcast that has no row first. See
   [token-issuance-design-invariants](memory/token-issuance-design-invariants.md).
+- **Two exemptions** (rulings of 2026-12-22): Hive votes and
+  `claim_reward_balance` need no row. A vote moves no money, and a repeat claim
+  moves nothing extra. See
+  [money-safety-alignment-rulings](memory/money-safety-alignment-rulings.md).
 - **One row per broadcast attempt.** Each attempt to broadcast a transaction
   inserts a new row. A retry never reuses an earlier row. No new attempt
   starts while a PENDING row for the same intent exists. Store the txid on the

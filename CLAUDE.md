@@ -162,6 +162,10 @@ Production runs these in order each cycle (see `sbirunner.sh`):
 timer (`systemd/blacklist.*`). When changing orchestration, update `sbirunner.sh`
 and this list together.
 
+The only script that anyone runs by hand is `hsbi_replay.py`. It is live: read
+[docs/replay_memos.md](docs/replay_memos.md) before you run or change it.
+Deferred work is listed in [docs/Pending_Items.md](docs/Pending_Items.md).
+
 ## Live-operation safety
 
 Scripts that **vote, transfer, claim rewards, issue tokens, or sign any

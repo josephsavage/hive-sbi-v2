@@ -24,7 +24,7 @@ This spec:
 1. numbers the rules of the standard (section 2);
 2. records which job meets which rule, with code references (sections 3 and 4);
 3. defines one work package per gap, ordered by risk (section 5);
-4. lists the questions that block a package (section 6).
+4. records the rulings on its questions (section 6).
 
 Each work package becomes one pull request. A package starts only after the
 lead developer answers its blocking questions.
@@ -114,14 +114,44 @@ process dies is not recorded anywhere except the chain. A second processing of
 the same op (F2, F8) sends the refund again. No duplicate guard exists, unlike
 `has_issuance_for_source` for Unit Conversion.
 
-**F2. A full refund also falls through to enrollment (PT, suspected defect).**
+A refund does not depend on a tokenization request. Each HBD transfer of
+0.005 or more to `steembasicincome` whose memo names another member is
+handled as a unit transfer (1 unit per 0.001 HBD). The job refunds each unit
+that the sender's shares do not cover, whoever the nominee is. Only the
+Unit Conversion issuance requires the nominee `sbi-tokens`. Outcomes of
+`parse_op`, run with fakes on 2026-12-22:
+
+| Transfer | Sender's shares | Nominee | Shares moved | Tokens issued | Refund |
+|---|---|---|---|---|---|
+| 0.500 HBD | 200 | `sbi-tokens` | 200 | 200 | 0.300 HBD |
+| 0.500 HBD | 200 | another member | 200 | None | 0.300 HBD |
+| 0.500 HBD | 900 | another member | 500 | None | None |
+| 0.500 HBD | 0 | another member | None | None | 0.500 HBD |
+| 5.000 HBD | 0 | another member | None, but 5 shares enrolled (F2) | None | 5.000 HBD |
+
+**F2. A full refund also falls through to enrollment (PT, confirmed defect).**
 When the sender has no transferable shares, `_handle_point_transfer` refunds
 the whole amount (`hivesbi/parse_hist_op.py:694`) and returns `False`
 (line 701). `parse_op` then calls `parse_transfer_in_op(op)`
-(line 1028) for the same op. If that path enrolls the transfer, the sender
-gets the HBD back and the shares as well. Unverified: whether
-`parse_transfer_in_op` enrolls such an op. Prove or disprove with a failing
-test first (money-safety.md §6).
+(line 1028) for the same op. The result depends on the amount:
+
+- **1 HBD or more:** that path writes a `Valid` trx row, so the sender gets
+  the HBD back and the enrollment as well.
+- **Under 1 HBD:** that path writes a `transaction_memo` row. A later replay
+  of that row can refund the same transfer again.
+
+A run of `parse_op` with fakes on 2026-12-22 showed both results. Unverified
+against prod: how often this happened. WP1 adds the failing test.
+
+F2 is one case of a wider defect. The lead developer ruled on 2026-12-22 that
+no HBD transfer is an enrollment (Q10). Today `parse_transfer_in_op` enrolls
+HBD in each case that `_handle_point_transfer` does not complete:
+
+- 1 HBD or more to `steembasicincome` where the nominee or the sender is not
+  a member (run with fakes for the nominee).
+- 1 HBD or more to `sbi2` to `sbi10`, which have no unit handling (run with
+  fakes).
+- HBD with an empty memo (read from the code, not run).
 
 Related resume gap (R9): `hsbi_transfer.py:126-140` resumes after the index of
 the last trx row for the account. An op that writes no trx row is processed
@@ -141,8 +171,9 @@ loop.
   cycle sends the welcome memo again.
 - A failed send prints a plain line, not `ALERT:`.
 
-Unverified against prod: which `transfer_memos` rows are enabled, and which
-account has `transfer_memo_sender = 1`.
+The lead developer stated on 2026-12-22 that no `transfer_memos` type is
+enabled in prod, and that only the welcome memo ever worked correctly. The
+defects above are therefore dormant.
 
 **F4. Issuance holds PENDING rows instead of settling them (ISS, UC).**
 `issue_balance_tokens` (line 247) and `issue_management_tokens` (line 305)
@@ -186,11 +217,27 @@ and sends (R7). Nothing refuses a double apply, asserts a count, asks for a
 backup, or stops the script while `sbirunner` runs (R10). The script applies
 today's point-transfer rules to old ops, with no block gate (R15).
 
+Defects found on 2026-12-22, while writing [replay_memos.md](../replay_memos.md):
+
+- `parse_transfer_in_op` stores no `trx_id` in `transaction_memo`, and the
+  table in the schema snapshot has no such column. The `--trx-id` option
+  therefore matches no row.
+- A replayed op has no `trx_id`, so `has_issuance_for_source` compares with
+  NULL and never finds the earlier issuance. A second replay of a transfer to
+  `sbi-tokens` issues the tokens again.
+- A replayed row stays in `transaction_memo`, so a later run processes it
+  again.
+- The script reads `minimum_vote_threshold` from `get_runtime()`, which has no
+  such key. It then uses 1 rshare per HBD, so a HIVE point transfer moves
+  almost nothing.
+
 **F9. One-off scripts write without a dry run (ONEOFF).**
 `hsbi_build_member_db.py`, `hsbi_reset_rshares.py`,
 `hsbi_update_curation_rshares.py`, `hsbi_check_member_db.py` and
 `hsbi_check_promotion_post.py` write to `sbi` and have no `--dry-run`
-argument. The audit did not read them in full.
+argument. The audit did not read them in full. The lead developer stated on
+2026-12-22 that nobody runs any of them by hand. The only script run by hand
+is `hsbi_replay.py`.
 
 **F10. No job has a deadline (all).**
 No runner job reads a deadline. `sbirunner.sh` runs the jobs in sequence, so
@@ -207,7 +254,20 @@ virtual-token rule.
 ## 5. Work packages
 
 The order follows risk: real funds without a row first, then ledger
-settlement, then tooling.
+settlement, then tooling. The rulings of 2026-12-22 (section 6) set the
+status of each package:
+
+| Package | Status |
+|---|---|
+| WP0 | Ready |
+| WP1 | Ready |
+| WP2 | Not in this release. See [Pending_Items.md](../Pending_Items.md). |
+| WP3 | Ready |
+| WP4 | Ready |
+| WP5 | Not in this release. Hive votes are exempt from R1 and R2. |
+| WP6 | Ready |
+| WP7 | Approved, low priority, not in this release |
+| WP8 | Ready, except the two vote jobs, which are not in this release |
 
 ### WP0. Shared helpers (enables WP1 to WP4)
 
@@ -223,11 +283,11 @@ settlement, then tooling.
 - **Tests:** move the existing history tests; add tests for the alert-state
   helper.
 
-### WP1. Refund write-ahead and the full-refund defect (F1, F2)
+### WP1. Refund write-ahead, and no enrollment from HBD (F1, F2)
 
-1. Write a failing test for F2: a point transfer from a sender with 0 shares.
-   Assert the refund, and assert no enrollment row. Stop and ask if the test
-   passes.
+1. Write failing tests for F2 and Q10. A sender with 0 shares gets the refund
+   and no enrollment, both under 1 HBD and at 1 HBD or more. Each other case
+   listed in F2 writes no enrollment.
 2. Add table `refund_log`: id, status (PENDING, BROADCAST, CONFIRMED, FAILED),
    source_trx_id, recipient, amount, symbol, sender_account, trx_id,
    error_message, broadcast_at, timestamps. Unique key on
@@ -239,25 +299,52 @@ settlement, then tooling.
    `chain_history.find_in_history` on the sender account's `transfer` ops.
 5. Print `ALERT:` for a FAILED refund (once, R12) and for a row stuck past 6
    hours (every cycle, live-job-stuck-row-alert.md).
-6. Decide (Q1) whether the job retries a FAILED refund in a new row.
+6. Retry a refund only when its row is proven FAILED (Q1). Each retry inserts
+   a new row. After 3 attempts for one source op, stop and print `ALERT:`.
+   An operator decides from there.
+7. Do not retry a refund that the account cannot pay. The refund account does
+   not hold enough HBD for most refund sizes, so an operator pays those by
+   hand (Q10). Read the account's HBD balance before the broadcast. When the
+   balance is too low, set the row to FAILED with the reason `insufficient
+   balance`, sign nothing, and print one `ALERT:` line with the recipient, the
+   amount and the source trx_id.
+8. Add an operator command that records a refund paid by hand: it takes the row
+   id and the txid, checks the transfer on chain, and settles the row. Document
+   the command for the operator.
+9. Process HBD only as a unit transfer (Q10). Move the units that the sender's
+   shares cover, refund the rest, and never enroll. `_handle_point_transfer`
+   reports a full refund as handled, so `parse_op` stops there.
+10. HBD that names no valid unit transfer (no member nominee, a sender who is
+   not a member, an empty memo, or another SBI account) writes one
+   `transaction_memo` row and one `ALERT:` line, at any amount. An operator
+   corrects the memo or refunds by hand. This step is the spec's proposal: Q10
+   rules out the enrollment, but does not say where the transfer goes.
+11. Gate steps 9 and 10 by block number (R15). An op before the switch block
+   keeps its old enrollment.
+12. A full refund and a `transaction_memo` row write no `trx` row, so
+   `hsbi_transfer.py` can read the same op again in the next run. Guard both
+   writes by the source op, so a second read changes nothing.
 
 - **Tests:** refund once per source op; second processing sends nothing;
   never-reached-chain error makes FAILED; unclear error stays PENDING;
-  history search settles both ways.
+  history search settles both ways; a PENDING row is never retried; no fourth
+  attempt; a low balance signs nothing and alerts once; no HBD path writes an
+  enrollment after the switch block; an op before the block keeps its result.
 - **Rollout:** SQL file `sql/<date>_refund_log.sql`; deploy; watch the
   journal for `ALERT:` over one day.
 
 ### WP2. Memo transfers (F3)
 
-1. Read prod: `SELECT memo_type, enabled FROM transfer_memos;` and the memo
-   sender account. Record the result in a memory file.
-2. If every type is disabled, ask (Q2) whether to remove the memo code. Stop
-   there if the answer is yes.
-3. Otherwise add table `memo_transfer_log` keyed by (memo_type, recipient,
+Not in this release (Q2). Every type is disabled, and the code may be removed.
+Do not enable a type before steps 1 to 3 below are done. The pending item in
+[Pending_Items.md](../Pending_Items.md) tracks the decision to rebuild or
+remove the module. A rebuild does this work:
+
+1. Add table `memo_transfer_log` keyed by (memo_type, recipient,
    trx row id). Send a memo only when no live row exists for its key. Insert
    the row before the send and settle it as in WP1.
-4. Send each memo once per triggering trx row, never per cycle.
-5. Print `ALERT:` for FAILED and stuck rows.
+2. Send each memo once per triggering trx row, never per cycle.
+3. Print `ALERT:` for FAILED and stuck rows.
 
 - **Tests:** a second cycle over the same trx rows sends nothing; a crash
   between send and member write does not resend the welcome memo.
@@ -274,18 +361,25 @@ settlement, then tooling.
      debit the balance in the same transaction (pik, Pending Balance
      Conversion).
    - No candidate, and history covers the window: FAILED.
-   - Two or more candidates, or history does not cover the window: keep
+   - Two or more candidates for equal rows (same recipient, quantity and
+     symbol), and the number of unsettled equal rows equals the number of
+     unmatched candidates: every row landed. Settle each row SUCCESS with one
+     candidate, in time order (Q3).
+   - The two numbers differ, or history does not cover the window: keep
      PENDING and print `ALERT:` (Q3).
 3. Once a later issuer row settles, mark each earlier unsettled row FAILED
-   after its expiration (R5).
+   after its expiration (R5). Exception (Q3): a row held as ambiguous in step
+   2 stays PENDING, because it may have landed, and FAILED would let the job
+   issue it twice.
 4. Never insert a row from chain data (R3, the PR #138 lesson).
-5. Unit Conversion (Q4): add a re-issue path for a FAILED Unit Conversion row,
-   in a new row with the same `source_trx_id`. Then apply R6 to Unit
+5. Unit Conversion (Q4): re-issue a proven FAILED Unit Conversion row
+   automatically, in a new row with the same `source_trx_id`. Then apply R6 to Unit
    Conversion as to the other rationales.
 
 - **Tests:** each match branch; a SUCCESS settle debits once; a held row
-  older than a settled row moves to FAILED; two equal issuances in one window
-  stay PENDING; Unit Conversion re-issue writes a new row.
+  older than a settled row moves to FAILED; two equal rows with two
+  candidates both settle; two equal rows with one candidate stay PENDING, also
+  after a later row settles; Unit Conversion re-issue writes a new row.
 - **Rollout:** shadow mode first: log each settlement decision with no write
   for one week, then compare with operator judgment.
 
@@ -294,29 +388,40 @@ settlement, then tooling.
 1. `hsbi_replay.py`: make the dry run the default; a real run needs `--apply`.
 2. The dry run prints each trx row, share change, refund and issuance it would
    write or send.
-3. Refuse an op whose `trx_id` already has a trx row; exit non-zero.
+3. Refuse an op whose `index` already has a `trx` row for the same source; exit
+   non-zero.
 4. Take `--expect N`; stop when the planned count differs.
 5. Refuse to run while `sbirunner` is active, with `GET_LOCK('hsbi_runner', 0)`
    that the runner jobs also take (lassecash-single-instance.md names
    `GET_LOCK` as the accepted alternative).
 6. Print a backup command for the touched tables, and a verification query.
-7. Apply the same frame to each ONEOFF script, or move it to an `attic/`
-   folder if no one runs it (Q5).
-8. R15: add a block gate before the next change to point-transfer or
+7. Move each script that nothing runs to an `attic/` folder (Q5). The
+   candidates are the ONEOFF scripts plus `hsbi_check_ops_db.py`,
+   `hsbi_compare_ops_db.py`, `hsbi_check_trx_database.py`,
+   `hsbi_update_trx_database.py` and `hsbi_stream_test_data.py`. First read
+   `check_blacklist.sh` on the production server: `systemd/blacklist.service`
+   runs it, and it is not in this repository. Then correct the
+   `hsbi_check_member_db.py` examples in `CLAUDE.md` and `README.md`.
+8. Store the `trx_id` in `transaction_memo`, so `--trx-id` and the Unit
+   Conversion duplicate guard work in a replay. Fix the rshares rate. Mark a
+   replayed row as done, so no later run processes it again (F8).
+9. Update [replay_memos.md](../replay_memos.md) in the same pull request.
+10. R15: add a block gate before the next change to point-transfer or
    delegation rules. Record the current rules' start block in the code.
 
 ### WP5. Hive votes (F5)
 
-Recommended: add a light `vote_log` row (authorperm, voter, weight, status,
-trx_id) before `c.upvote`, settled by the existing `has_voted` read. Print
-`ALERT:` for a post that ends with no vote after 5 tries. Alternative (Q6):
-record a documented R1 exemption, with the `has_voted` guard as the reason,
-and add only the alert.
+No work in this release (Q6). Hive votes are exempt from R1 and R2: a vote
+moves no money, the `has_voted` read of the chain guards a repeat, and a
+write-ahead row adds complexity for little value. The job
+`hsbi_upvote_post_comment.py` does not change. The alert for a post that ends
+with no vote after 5 tries is a pending item
+([Pending_Items.md](../Pending_Items.md)).
 
 ### WP6. Reward claims and dividends (F6)
 
-1. Record R1 and R2 as exempt for `claim_reward_balance`, with the reason: a
-   repeat claim moves nothing (Q7).
+1. `claim_reward_balance` is exempt from R1 and R2 (Q7), because a repeat
+   claim moves nothing extra. State the exemption in a code comment.
 2. Replace `claimed_count > 0` with a database flag: write "claimed, batch
    due" in the claim's transaction, and clear it in the transaction that runs
    `usp_curation_dividends`. The next run then runs a skipped batch.
@@ -326,9 +431,11 @@ and add only the alert.
 ### WP7. L-cash vote attempt rows (F7)
 
 Insert a new attempt row for each broadcast, linked to the candidate row,
-instead of returning the candidate row to `QUALIFIED`. This needs a ruling
-(Q8), because lassecash-settled-rows-are-terminal.md defines the row's
-lifecycle.
+instead of returning the candidate row to `QUALIFIED`. The lead developer
+approved this at low priority (Q8). It replaces the part of the 2026-11-19
+lifecycle that returns a row to `QUALIFIED`; update
+lassecash-settled-rows-are-terminal.md in the same pull request. It is not in
+this release, because Q6 keeps every vote job unchanged.
 
 ### WP8. Job deadlines (F10)
 
@@ -339,21 +446,31 @@ lifecycle.
    exits 0.
 3. Pass the remaining time as the timeout of network calls where nectar allows
    it.
-4. Values per job: Q9.
+4. Values per job (Q9): issuance 900 s, votes 600 s, transfer 300 s, every
+   other job 300 s. Issuance needs 900 s because the measured peak of about 766
+   issuances takes about 12.8 minutes at one broadcast per second.
+5. Leave `hsbi_upvote_post_comment.py` and `hsbi_lassecash_vote.py` without a
+   deadline in this release (Q6). Their value applies when a later release
+   changes the vote jobs.
 
-## 6. Open questions for the lead developer
+## 6. Rulings of 2026-12-22
 
-| Id | Blocks | Question |
-|---|---|---|
-| Q1 | WP1 | Does the job retry a FAILED refund automatically, in a new row, or does an operator decide? |
-| Q2 | WP2 | If every `transfer_memos` type is disabled in prod, may the memo code be removed? |
-| Q3 | WP3 | Two equal issuances (same recipient, quantity, window) cannot be told apart on chain. Is "keep PENDING and alert" the right rule? |
-| Q4 | WP3 | May a FAILED Unit Conversion be re-issued automatically in a new row with the same `source_trx_id`? |
-| Q5 | WP4 | Which ONEOFF scripts are still in use? May unused ones move to `attic/`? |
-| Q6 | WP5 | Votes: write-ahead `vote_log` row, or a documented exemption plus an alert? |
-| Q7 | WP6 | Is the claim exemption from R1 and R2 accepted? |
-| Q8 | WP7 | May the vote job move to one attempt row per broadcast? This changes the 2026-11-19 lifecycle ruling. |
-| Q9 | WP8 | What deadline does each job get? A starting proposal: issuance 600 s, votes 600 s, transfer 300 s, every other job 300 s. |
+The lead developer (josephsavage) answered Q1 to Q10 on 2026-12-22.
+
+| Id | Package | Question | Ruling |
+|---|---|---|---|
+| Q1 | WP1 | Does the job retry a FAILED refund automatically? | Yes, in a new row, only when the failure is proven. After 3 attempts the job stops and prints `ALERT:`. |
+| Q2 | WP2 | May the memo code be removed? | Yes. No type is enabled in prod, and only the welcome memo ever worked correctly. The module may be worth another look later, so it is a pending item. No work in this release. |
+| Q3 | WP3 | Is "keep PENDING and alert" right for equal issuances? | Yes, with one addition: when the unsettled rows and the chain candidates are equal in number, settle them all. An ambiguous row is an exception to R5 and never moves to FAILED on a later settlement. |
+| Q4 | WP3 | May a FAILED Unit Conversion be re-issued automatically? | Yes, in a new row with the same `source_trx_id`, only when the failure is proven. |
+| Q5 | WP4 | Which one-off scripts are in use? | Only the memo replay script, `hsbi_replay.py`. Its use must be documented ([replay_memos.md](../replay_memos.md)). The other scripts may move to `attic/`. |
+| Q6 | WP5 | Do votes get a write-ahead row? | No. Votes move no money, and the row adds complexity for little value. Do not change how votes go out in this release. |
+| Q7 | WP6 | Is the claim exemption from R1 and R2 accepted? | Yes. The skipped-dividend fix goes ahead. |
+| Q8 | WP7 | May the L-cash vote job use one row per attempt? | Yes, at low priority. It replaces that part of the 2026-11-19 lifecycle. Not in this release (Q6). |
+| Q9 | WP8 | What deadline does each job get? | Issuance 900 s, votes 600 s, transfer 300 s, every other job 300 s. The vote jobs wait for a later release (Q6). |
+| Q10 | WP1 | A member sends HBD, names another member, and holds too few shares. Is the transfer a unit transfer to refund, or a sponsorship to enroll? | A unit transfer. No HBD transfer is an enrollment. Move the covered units, refund the rest, and never enroll. The refund account cannot pay most refund sizes, so those refunds fail and an operator pays them by hand. |
+
+No question is open.
 
 ## 7. Out of scope
 
