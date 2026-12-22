@@ -201,7 +201,8 @@ SOURCE_DEPOSIT = "deposit"
 # held 621 transactions (7 pages) on 2026-12-21.
 FULL_RESCAN_EVERY = timedelta(hours=24)
 # A contract that took a deposit is read this many times before the check
-# decides it is not a dex pool. One empty read never drops a pool.
+# decides it is not a dex pool, until the next full scan. One empty read
+# never drops a pool.
 CANDIDATE_READS = 3
 
 # A contract-upgrade hold (ruling of 2026-12-18): Magi holds a queued contract
@@ -249,8 +250,9 @@ class SafetySettings:
     # The pool the arbitrage trades through. A change to it stops trading even
     # when the account holds no LP there.
     trade_pool: str = ALTERA_POOL_ID
-    # The pools where a change matters this cycle (LP above zero, or the trade
-    # pool). None means every pool in `contracts`. check() sets it.
+    # The pools where a change matters this cycle: LP above zero now or in the
+    # last reading, or the trade pool. None means every pool in `contracts`.
+    # check() sets it.
     exposed_pools: frozenset = None
 
     @property
@@ -934,13 +936,32 @@ def consensus_value(info):
     }, sort_keys=True)
 
 
+def read_contract(magi, contract_id):
+    """One watched contract's record and its queued updates. Raises MagiError when either is missing.
+
+    Magi answers findContract for an id it does not hold with no row and no
+    error. That answer is a failed read, not a contract change: the check
+    pauses and reads again next cycle (ruling of 2026-12-22).
+    """
+    contract = magi.find_contract(contract_id)
+    if not contract:
+        raise MagiError("Magi returned no record of the contract")
+    return contract, magi.pending_contract_updates(contract_id)
+
+
 def observe(magi, settings, get=http_get):
-    """Read every watched value. Returns (observed {item: value}, findings).
+    """Read every watched value. Returns (observed {item: value}, findings, unread).
 
     Findings here are the ones that need no baseline: too few nodes, nodes that
     disagree on consensus, processing suspended.
+
+    unread is {contract id: reason} for each contract that read_contract()
+    could not read. Those contracts have no items in observed, so their
+    baseline stays. A failed pool does not stop the other reads. A failed
+    LasseCash core, token or router ends the contract reads, because check()
+    ends the cycle for it.
     """
-    observed, findings = {}, []
+    observed, findings, unread = {}, [], {}
     infos = []
     for url in settings.magi_nodes:
         try:
@@ -963,12 +984,18 @@ def observe(magi, settings, get=http_get):
             findings.append(Finding(FULL_EXIT, "Magi processing suspended (recovery or halt)",
                                     ", ".join(u for u, i in infos if i.get("processing_suspended")),
                                     paid_exit=True))
-    for cid, _role in settings.contracts:
-        contract = magi.find_contract(cid) or {}
+    for cid, role in settings.contracts:
+        try:
+            contract, queued = read_contract(magi, cid)
+        except MagiError as exc:
+            unread[cid] = str(exc)
+            if role != ROLE_POOL:
+                break
+            continue
         observed[f"contract:{cid}:code"] = contract.get("code") or ""
         observed[f"contract:{cid}:owner"] = contract.get("owner") or ""
         pending = sorted((p.get("code") or "", int(p.get("activation_height") or 0))
-                         for p in magi.pending_contract_updates(cid))
+                         for p in queued)
         observed[f"contract:{cid}:pending"] = json.dumps(pending)
     for asset, _token, address, _fee in settings.bridged:
         if address:
@@ -980,7 +1007,7 @@ def observe(magi, settings, get=http_get):
             observed["deploy:images"] = json.dumps(images)
         except (urllib.error.URLError, OSError) as exc:
             print(f"{LOG}: deployment file unreadable: {exc}")
-    return observed, findings
+    return observed, findings, unread
 
 
 def upgrade_resume_at(part, seen, now):
@@ -1154,6 +1181,9 @@ def discover_pools(magi, settings, scan, now):
     to fail, not on every cycle while it keeps failing, because a failing
     scan hides only pools that are new. A router deposit that names no pool
     alerts once per transaction.
+
+    A full scan clears scan["not_pools"], so the check reads each dropped
+    contract again (ruling of 2026-12-22).
     """
     scan = dict(scan or {"block": 0, "failing": False})
     block = int(scan.get("block") or 0)
@@ -1180,6 +1210,7 @@ def discover_pools(magi, settings, scan, now):
              "unnamed": sorted(alerted)}
     if full:
         state["full_at"] = now.isoformat(timespec="seconds")
+        state["not_pools"] = []
     return deposit_pools(records, settings), state
 
 
@@ -1212,7 +1243,7 @@ def read_tracked_pools(magi, settings, previous, found, scan):
     A contract that took a deposit but does not read as a dex pool stays a
     candidate in scan["candidates"] and is read again each cycle. After
     CANDIDATE_READS such reads it moves to scan["not_pools"] and is not read
-    again. scan is updated in place.
+    again until the next full scan. scan is updated in place.
     """
     candidates = {pid: dict(c) for pid, c in (scan.get("candidates") or {}).items()}
     not_pools = set(scan.get("not_pools") or [])
@@ -1236,7 +1267,7 @@ def read_tracked_pools(magi, settings, previous, found, scan):
             misses = candidates[pool_id]["misses"] + 1
             if misses >= CANDIDATE_READS:
                 print(f"{LOG}: {pool_id} took a deposit but read as no dex pool "
-                      f"{misses} times; not tracked")
+                      f"{misses} times; not read again until the next full scan")
                 del candidates[pool_id]
                 not_pools.add(pool_id)
             else:
@@ -1261,6 +1292,65 @@ def alert_unreadable(unreadable, was_unreadable):
                   f"removal waits until it reads again: {why}")
     for pool_id in sorted(was - set(unreadable)):
         print(f"{LOG}: pool {pool_id} reads again")
+
+
+def alert_unread_contracts(unread, was_unread, observed, settings):
+    """ALERT: when a watched contract's read starts to fail; a routine line while it keeps failing.
+
+    A contract that observe() did not reach this cycle gets no line.
+    """
+    roles = dict(settings.contracts)
+    for cid, why in sorted(unread.items()):
+        if cid in was_unread:
+            print(f"{LOG}: contract {cid} still could not be read: {why}")
+            continue
+        effect = ("the other pools' exits go on" if roles.get(cid) == ROLE_POOL
+                  else "no exit is planned until it reads again")
+        print(f"ALERT: Magi contract {cid} ({roles.get(cid)}) could not be read; "
+              f"trading pauses and {effect}: {why}")
+    for cid in sorted(was_unread):
+        if f"contract:{cid}:code" in observed:
+            print(f"{LOG}: contract {cid} reads again")
+
+
+def early_scan_state(stored, scan):
+    """The scan state that is safe to save before the cycle's last transaction.
+
+    The alert state is saved early, so a read that fails later in the cycle
+    cannot repeat an alert next cycle. Everything that the last transaction
+    must confirm stays as stored:
+
+    - the cursor (block, full_at), so a deposit is never passed over unsaved;
+    - a candidate that read as a pool this cycle, until its position is saved;
+    - a contract in unread_contracts that read again this cycle, until the
+      findings from that read are saved.
+    """
+    dropped = set(scan.get("not_pools") or [])
+    candidates = {**(stored.get("candidates") or {}), **(scan.get("candidates") or {})}
+    return {**scan, "block": stored.get("block", 0), "full_at": stored.get("full_at"),
+            "candidates": {pid: c for pid, c in candidates.items() if pid not in dropped},
+            "unread_contracts": {**(stored.get("unread_contracts") or {}),
+                                 **(scan.get("unread_contracts") or {})}}
+
+
+def queued_before_lp(settings, pool_ids, observed, watch, now):
+    """Findings for updates that were queued before the check first saw LP in these pools.
+
+    Such an update is already the baseline (accepted while the pool held no
+    LP) or becomes the baseline this cycle (the first reading of the pool).
+    The comparison with the baseline therefore raises nothing, and the account
+    would lose Magi's 48-hour warning. An update that differs from the
+    baseline is left out: change_findings() already covers it.
+    """
+    findings = []
+    for pool_id in sorted(pool_ids):
+        item = f"contract:{pool_id}:pending"
+        seen = observed.get(item, "[]")
+        if seen != "[]" and seen == (watch.get(item) or {}).get("accepted", seen):
+            finding = change_findings(settings, item, "[]", seen, now)
+            if finding:
+                findings.append(finding)
+    return findings
 
 
 def price_moved_pct(before, now):
@@ -1698,14 +1788,20 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
     The pools come from magi_positions, the config and the deposits that
     discover_pools() finds. The check reads and watches every tracked pool,
     but a change to a pool raises the level only when the pool is exposed:
-    the account holds LP in it, or it is the trade pool. A change to another
-    pool becomes the baseline without a finding, so the baseline is current
-    if the account deposits there again.
+    the account holds LP in it now or held LP in the last reading, or it is
+    the trade pool. A change to another pool becomes the baseline without a
+    finding, so the baseline is current if the account deposits there again.
+    An update that is still queued when LP appears raises the level then.
 
     A pool that cannot be read is skipped this cycle (ruling of 2026-12-21):
     the check alerts once, pauses trading, keeps watching the pool's
     contract with its stored exposure, and plans no removal for it until it
     reads again. The other pools' exits go on.
+
+    A pool whose contract cannot be read pauses trading and alerts once. The
+    other pools' exits go on, and so does that pool's own exit when its state
+    reads. A LasseCash core, token or router that cannot be read ends the
+    cycle with a MagiError, which guarded_check() turns into a pause.
     """
     with db2.engine.begin() as conn:
         watch = load_watch(conn)
@@ -1718,26 +1814,44 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
     positions, unreadable, registry = read_tracked_pools(magi, settings, previous, found, scan)
     alert_unreadable(unreadable, stored_scan.get("unreadable") or [])
     scan["unreadable"] = sorted(unreadable)
-    # The alert state (failing, unreadable, unnamed, candidates) is saved now,
-    # so a read that fails later in the cycle cannot repeat an alert next
-    # cycle. The cursor (block, full_at) moves only with the positions, in
-    # the last transaction, so a deposit is never passed over unsaved.
     with db2.engine.begin() as conn:
-        save_scan(conn, {**scan, "block": stored_scan.get("block", 0),
-                         "full_at": stored_scan.get("full_at")}, now)
+        save_scan(conn, early_scan_state(stored_scan, scan), now)
 
-    # An unreadable pool that was stored keeps its watch and its stored
-    # exposure, so a change to it still raises the level. Its removal waits
-    # until it reads again: an exit is never planned from a stale LP.
+    # A pool that held LP in the last reading stays exposed this cycle. LP
+    # that vanishes in the cycle where the contract changes is a risk sign,
+    # and an unreadable pool keeps its watch and its stored exposure. The
+    # removal of an unreadable pool waits until it reads again: an exit is
+    # never planned from a stale LP.
+    #
+    # was_unread holds {contract id: {"exposed", "new_lp"}} for the contracts
+    # whose last read failed. Their positions were saved then, so these flags
+    # carry what the comparison of LP figures can no longer show.
+    was_unread = stored_scan.get("unread_contracts") or {}
     exposed = {pid for pid, pos in positions.items() if pos["lp"] > 0} | {settings.trade_pool}
-    exposed |= {pid for pid in unreadable if (previous.get(pid) or {}).get("lp", 0) > 0}
+    exposed |= {pid for pid, pos in previous.items() if pos["lp"] > 0}
+    exposed |= {cid for cid, flags in was_unread.items() if flags["exposed"]}
+    new_lp = {pid for pid, pos in positions.items()
+              if pos["lp"] > 0 and (previous.get(pid) or {}).get("lp", 0) <= 0}
+    new_lp |= {cid for cid, flags in was_unread.items() if flags["new_lp"]}
     watched = [p for p in unreadable if p in previous or p == settings.trade_pool]
     settings = settings.with_pools(list(positions) + watched, exposed)
     print(f"{LOG}: tracking {len(positions) + len(unreadable)} pools, LP in "
           f"{sum(1 for pos in positions.values() if pos['lp'] > 0)}, unreadable "
           f"{len(unreadable)}")
 
-    observed, findings = observe(magi, settings, get)
+    observed, findings, unread = observe(magi, settings, get)
+    alert_unread_contracts(unread, was_unread, observed, settings)
+    scan["unread_contracts"] = {cid: {"exposed": cid in exposed, "new_lp": cid in new_lp}
+                                for cid in unread}
+    with db2.engine.begin() as conn:
+        save_scan(conn, early_scan_state(stored_scan, scan), now)
+    unread_pools = [cid for cid in unread if cid in settings.pools]
+    if len(unread_pools) < len(unread):
+        raise MagiError("; ".join(f"contract {cid}: {why}" for cid, why in unread.items()
+                                  if cid not in unread_pools))
+    if unread_pools:
+        findings.append(Finding(PAUSE, "pool contract could not be read",
+                                ", ".join(sorted(unread_pools))))
     if unreadable:
         # A failure to read is never a reason to trade.
         findings.append(Finding(PAUSE, "tracked pool could not be read",
@@ -1785,6 +1899,7 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
             findings.append(finding)
             if finding.resume_at:
                 accept_now.append((item, seen))
+        findings += queued_before_lp(settings, new_lp, observed, watch, now)
 
     decision = most_serious(findings, hold)
     if hold:

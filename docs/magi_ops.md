@@ -32,7 +32,7 @@ The rulings behind the thresholds are in [agent/memory/](agent/memory/).
 | Shadow run | A run that plans and dry-runs an operation, records it with status `SHADOW` or a "shadow run" note, and signs nothing. |
 | Level | The safety check's decision for one cycle: `none`, `pause`, `stop`, `exit_pool`, `exit_all_pools` or `full_exit`. Before 2026-12-21, `exit_all_pools` was named `exit_altera`. |
 | Tracked pool | A pool that the check reads every cycle and keeps in `magi_positions`. See [3.1](#31-tracked-pools). |
-| Exposed pool | A tracked pool where the account holds LP, or the trade pool (`lassecash_arb.altera_pool_id`). Only a change to an exposed pool raises the level. |
+| Exposed pool | A tracked pool where the account holds LP now or held LP in the last reading, or the trade pool (`lassecash_arb.altera_pool_id`). Only a change to an exposed pool raises the level. |
 | Hold | A level of `stop` or above that the job saves in `magi_watch` (row `state:hold`). A hold survives restarts. |
 | HBD | Hive Backed Dollars. |
 | RC | Magi resource credits. Each Magi call reserves its `rc_limit` for 5 days. |
@@ -171,7 +171,9 @@ The job finds deposits this way:
 - A contract that takes a deposit but does not name two assets is a
   candidate, not a tracked pool. The job reads it again each cycle and
   tracks it as soon as it names two assets. After 3 reads with no assets, the
-  job stops reading it. One empty answer from a node never drops a pool.
+  job stops reading it until the next full scan. Each full scan, every 24
+  hours, gives the contract 3 more reads (ruling of 2026-12-22). Empty
+  answers from a node never drop a pool for good.
 
 The job never tracks the LasseCash core contract, its token or the router as
 pools. The core contract holds the LasseCash core pool, and the account holds
@@ -201,10 +203,26 @@ When the state read of one tracked pool fails, or a pool already in
   removal from a stale LP figure is a blind exit. The other pools' exits go
   on.
 
+When the job cannot read the contract record or the queued updates of one
+tracked pool, trading pauses for the cycle. The job prints `ALERT: Magi
+contract <id> (pool) could not be read` once, and `contract <id> reads again`
+when the read recovers. The baseline stays. The exits from every pool go on,
+and they include that pool when its state reads. The next cycle reads the
+contract again. The pool keeps its exposure until that read succeeds.
+
 The job reads every tracked pool each cycle and watches its code, owner and
-queued updates. A change to a pool that is not exposed becomes the baseline
-without a finding, so the baseline is current when the account deposits
-there again.
+queued updates. A pool is exposed when the account holds LP in it now, when
+the account held LP in it in the last reading, or when it is the trade pool.
+LP that reads 0 in the cycle where the contract changes therefore still
+raises the level.
+
+A change to a pool that is not exposed becomes the baseline without a
+finding, so the baseline is current when the account deposits there again.
+One exception applies: an update that is still queued when the job first sees
+LP in the pool raises `exit_pool` in that cycle. Without this rule, the
+account would lose the 48-hour warning. The finding does not repeat while the
+LP stays, so `--clear-stop` holds. A deposit into a pool whose upgrade is
+queued therefore trips an exit.
 
 ### 3.2 Which pools an exit empties
 
@@ -212,7 +230,7 @@ The exit levels form a hierarchy:
 
 | Level | Trigger | Pools emptied |
 |---|---|---|
-| `exit_pool` | A change to one exposed pool's own contract (code, queued update, owner), or a node release that names that pool | That pool only |
+| `exit_pool` | A change to one exposed pool's own contract (code, queued update, owner), an update already queued when LP first appears in the pool, or a node release that names that pool | That pool only |
 | `exit_all_pools` | A change that reaches every pool: the router contract, a node release on contract execution, a release or config file that cannot be read, an unclear risk check on a `full_exit` file | Every tracked pool where the account holds LP |
 | `full_exit` | A consensus change, a halt, a bridge or vault rule (see [4](#4-safety-trip-conditions)) | Every tracked pool, then HBD and HIVE go home |
 
@@ -233,6 +251,9 @@ next cycle.
 | Fewer than `magi_safety.min_nodes` Magi nodes answer | `pause` | None |
 | A Magi read fails during the check | `pause` | None |
 | The state read of one tracked pool fails | `pause` | None. The job skips that pool and checks the others; see [3.1](#31-tracked-pools). |
+| The contract read of one tracked pool fails | `pause` | None. The baseline stays, and the exits go on; see [3.1](#31-tracked-pools). |
+| The contract read of the LasseCash core, its token or the router fails | `pause` | None. The baseline stays. The job ends the check, plans no exit this cycle, and prints one `ALERT:` line. |
+| Magi returns no record for a watched contract | `pause` | None. The job treats the answer as a failed contract read and reads again next cycle (ruling of 2026-12-22). |
 | Any other error in the check | `stop` | Manual |
 | The database fails while the job reads or saves the hold | `stop` | Not saved. The next cycle decides again. |
 | A watch item appears that the baseline lacks, such as a new address or a new contract id | `none` | None. The job accepts the new item as baseline without a finding. |
@@ -257,7 +278,7 @@ these contracts. The contract ids come from the `lassecash_arb` block.
 | `lassecash_arb.core_contract_id` | LasseCash core | `stop`, contract-upgrade hold | `stop`, manual |
 | `lassecash_arb.token_id` | LASSECASH token | `stop`, contract-upgrade hold | `stop`, manual |
 | Each exposed tracked pool | Pool | `exit_pool` for that pool, contract-upgrade hold | `exit_pool`, manual |
-| A tracked pool that is not exposed | Pool | No finding. The new value becomes the baseline. | No finding |
+| A tracked pool that is not exposed | Pool | No finding. The new value becomes the baseline. An update still queued when LP appears sets `exit_pool` then. | No finding |
 | `lassecash_arb.router_id` | DEX router | `exit_all_pools`, contract-upgrade hold | `exit_all_pools`, manual |
 
 Resume time of a contract-upgrade hold:
@@ -439,7 +460,7 @@ combines with either.
 |---|---|---|---|---|
 | `enabled` | `false` | `false` | Runs the safety check and the exits phase in every arbitrage run. | Off: no watching, no exits, and round trips stay `SHADOW`. |
 | `act` | `false` | `false` | Lets exit steps sign. | Off: exits are `SHADOW` rows. On: the job needs the active key of `lassecash_arb.account`. |
-| `pools` | `[]` | `[]` | Extra pools to track, in addition to the trade pool and the pools that the account's deposits reached. See [3.1](#31-tracked-pools). | A listed pool is tracked before any deposit shows up. Ids of the LasseCash core, its token or the router are ignored. |
+| `pools` | `[]` | `[]` | Extra pools to track, in addition to the trade pool and the pools that the account's deposits reached. See [3.1](#31-tracked-pools). | A listed pool is tracked before any deposit shows up. Ids of the LasseCash core, its token or the router are ignored. An id that Magi has no record of pauses trading every cycle. |
 | `min_nodes` | `2` | `2` | Number of Magi nodes that must answer each check. | Fewer answers: `pause`. A value above the number of configured nodes pauses every cycle. |
 | `node_repo` | `vsc-eco/go-vsc-node` | `vsc-eco/go-vsc-node` | GitHub repository for release diffs and config files. | A wrong repository makes every release unreadable: `exit_all_pools`. |
 | `deployment_compose_url` | `""` | `""` | URL of a Docker Compose file whose `image:` tags are watched. | Empty: not watched. Unreadable: logged, no finding. A tag change: `stop`. |
@@ -606,6 +627,7 @@ Search the journal with `journalctl -u sbirunner | grep ALERT`.
 | `ALERT: Magi exit: <asset> balance unreadable` | Arbitrage | The job could not read a bridged balance. The other steps went out. | Check the token id and the Magi nodes. |
 | `ALERT: Magi pool discovery failed` | Arbitrage | The job could not read the account's Magi transactions. It tracks only the pools already known. Prints once, when the failure starts. | Check the Magi nodes. A deposit made during the failure is found when the read recovers. |
 | `ALERT: Magi pool <id> could not be read` | Arbitrage | The state read of one tracked pool failed, or a known pool read with no assets. Trading pauses, and that pool's removal waits. The other pools' exits go on. Prints once, when the failure starts. | Check the Magi nodes and the pool contract. The job prints `pool <id> reads again` when it recovers. |
+| `ALERT: Magi contract <id> (<role>) could not be read` | Arbitrage | The read of a watched contract failed, or Magi returned no record of it. Trading pauses. For a pool, the exits go on. For the LasseCash core, its token or the router, no exit is planned until it reads again. Prints once, when the failure starts. | Check the Magi nodes and the contract id. The job prints `contract <id> reads again` when it recovers. |
 | `ALERT: Magi deposit <trx> names no pool in its ledger` | Arbitrage | A confirmed router deposit by the account names no pool contract, so the job cannot track the LP it made. Prints once per transaction. | Find the pool by hand and add its id to `magi_safety.pools`. |
 | `ALERT: FAILED Magi exit` | Arbitrage | A live exit step ended `FAILED`. The next cycle plans it again. | Read `magi_exit_log.error_message`. |
 | `ALERT: stuck ... Magi exit` | Arbitrage | A live exit row is unsettled 6 hours after the send. | Find the transaction on chain. |
@@ -616,7 +638,7 @@ Search the journal with `journalctl -u sbirunner | grep ALERT`.
 
 | Table | Written by | Contents |
 |---|---|---|
-| `magi_watch` | Safety check | Each watched value as accepted and as last seen. The row `state:hold` holds the hold. The row `state:pool_scan` holds the pool discovery cursor. `--accept-baseline` changes neither row. |
+| `magi_watch` | Safety check | Each watched value as accepted and as last seen. The row `state:hold` holds the hold. The row `state:pool_scan` holds the pool discovery cursor and the alert state of the reads. `--accept-baseline` changes neither row. |
 | `magi_risk_review` | Safety check | One row per node release reviewed: category, verdict, findings, error. |
 | `magi_positions` | Safety check | The registry of tracked pools: one row per pool, with the account's LP and the reserves as last read, and why the pool is tracked (`source`, `first_tx`, `discovered_at`). The price guard compares against it. |
 | `magi_exit_log` | Exits phase | One row per exit step: `SHADOW`, `SKIPPED`, `PENDING`, `BROADCAST`, `CONFIRMED` or `FAILED`. |

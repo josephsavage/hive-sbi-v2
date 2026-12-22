@@ -88,6 +88,7 @@ class FakeMagi:
         self.tx_error = None
         self.scans = []
         self.state_errors = {}
+        self.contract_errors = {}
 
     def node_info(self, url):
         info = self.nodes.get(url)
@@ -99,6 +100,8 @@ class FakeMagi:
         return self.contracts.get(cid)
 
     def pending_contract_updates(self, cid):
+        if cid in self.contract_errors:
+            raise MagiError(self.contract_errors[cid])
         return self.pending.get(cid, [])
 
     def account_balances(self, account):
@@ -1117,8 +1120,29 @@ class PoolHierarchyTests(unittest.TestCase):
         self.assertEqual(self.store.scan["not_pools"], [NOT_POOL])
         reads = []
         self.magi.get_state = lambda cid, keys, encoding=None: reads.append(cid) or {}
-        self.run_check(now=NOW + timedelta(hours=25))   # a full rescan finds t2 again
+        self.run_check(now=NOW + timedelta(hours=1))
         self.assertNotIn(NOT_POOL, reads)
+        # Each full scan reads the contract again, up to three times (ruling of 2026-12-22).
+        for minutes in range(5):
+            self.run_check(now=NOW + timedelta(hours=25, minutes=minutes))
+        self.assertEqual(reads.count(NOT_POOL), ms.CANDIDATE_READS)
+        self.assertEqual(self.store.scan["not_pools"], [NOT_POOL])
+
+    def test_a_dropped_pool_that_reads_again_is_tracked_after_the_next_full_scan(self):
+        # A node answers the pool's state with nothing for three cycles.
+        self.magi.pools[POOL2] = {}
+        for _ in range(ms.CANDIDATE_READS):
+            self.run_check()
+        self.assertEqual(self.store.scan["not_pools"], [POOL2])
+        self.magi.pools[POOL2] = pool_state(a1="hive", lp=7_000)
+        self.run_check(now=NOW + timedelta(hours=1))
+        self.assertNotIn(POOL2, self.store.registry)
+        self.run_check(now=NOW + timedelta(hours=25))
+        self.assertEqual(self.store.registry[POOL2]["first_tx"], "t1")
+        self.assertEqual(self.store.scan["not_pools"], [])
+        self.magi.pending[ROUTER] = [{"code": "x", "activation_height": 5}]
+        self.assertEqual(self.removals(self.run_check(now=NOW + timedelta(hours=26))),
+                         sorted([POOL, POOL2]))
 
     def test_a_router_deposit_with_no_pool_alerts_once(self):
         lost = {**deposit_tx("t2", 101, POOL2), "ledger_to": [f"contract:{ROUTER}"]}
@@ -1192,6 +1216,163 @@ class PoolHierarchyTests(unittest.TestCase):
         d = self.run_check()
         self.assertEqual(d.level, ms.PAUSE)
         self.assertFalse(d.trading_allowed)
+
+    # --- second review of PR #146 (2026-12-22): F1 to F6 -------------------------------
+    QUEUED = [{"code": "v2", "activation_height": 5}]
+
+    def guarded(self, now=NOW):
+        with self.store.patched(), contextlib.redirect_stdout(self.out):
+            return ms.guarded_check(FakeDB(), self.magi, safety(), risk(), now, no_fetch,
+                                    self.risk_check)
+
+    @contextlib.contextmanager
+    def balances_down(self):
+        def down(account):
+            raise MagiError("balance read failed")
+        with patch.object(self.magi, "account_balances", down):
+            yield
+
+    def clear_hold(self):
+        del self.store.watch[ms.HOLD_ITEM]
+
+    def test_a_new_deposit_pool_with_a_queued_update_is_exited(self):
+        self.magi.txs = []
+        self.baseline()
+        self.magi.txs = [deposit_tx("t1", 100, POOL2)]
+        self.magi.pending[POOL2] = self.QUEUED
+        d = self.run_check()
+        self.assertEqual((d.level, d.pools), (ms.EXIT_POOL, {POOL2}))
+        self.assertTrue(d.auto_resume)
+        # The finding does not repeat while LP stays: a cleared hold stays cleared.
+        self.clear_hold()
+        self.assertTrue(self.run_check().trading_allowed)
+
+    def test_an_update_queued_at_lp_zero_raises_when_lp_appears(self):
+        self.magi.pools[POOL2] = pool_state(a1="hive", lp=0)
+        self.baseline()
+        self.magi.pending[POOL2] = self.QUEUED
+        self.assertTrue(self.run_check().trading_allowed)
+        self.magi.pools[POOL2] = pool_state(a1="hive", lp=500)
+        d = self.run_check()
+        self.assertEqual((d.level, d.pools), (ms.EXIT_POOL, {POOL2}))
+        self.clear_hold()
+        self.assertTrue(self.run_check().trading_allowed)
+
+    def test_a_queued_update_is_found_when_the_contract_read_failed_as_lp_appeared(self):
+        # The LP is saved in the cycle where the contract read fails. The next
+        # cycle must still treat the pool as new.
+        self.magi.pools[POOL2] = pool_state(a1="hive", lp=0)
+        self.baseline()
+        self.magi.pending[POOL2] = self.QUEUED
+        self.assertTrue(self.run_check().trading_allowed)
+        self.magi.pools[POOL2] = pool_state(a1="hive", lp=500)
+        self.magi.contract_errors[POOL2] = "timeout"
+        self.assertEqual(self.run_check().level, ms.PAUSE)
+        self.assertEqual(self.store.positions[POOL2]["lp"], 500)
+        self.magi.contract_errors = {}
+        # A cycle that reads the contract but fails later loses nothing.
+        with self.balances_down():
+            self.assertEqual(self.guarded().level, ms.PAUSE)
+        d = self.run_check()
+        self.assertEqual((d.level, d.pools), (ms.EXIT_POOL, {POOL2}))
+        self.assertEqual(self.store.scan["unread_contracts"], {})
+
+    def test_one_failed_contract_read_does_not_stop_the_exits(self):
+        self.baseline()
+        self.magi.pending[ROUTER] = self.QUEUED
+        self.magi.contract_errors[POOL2] = "resolver failed"
+        for _ in range(2):
+            d = self.run_check()
+            self.assertEqual(d.level, ms.EXIT_ALL_POOLS)
+            self.assertFalse(d.trading_allowed)
+            self.assertEqual(self.removals(d), sorted([POOL, POOL2]))
+        self.assertEqual(self.out.getvalue().count(f"ALERT: Magi contract {POOL2} (pool)"), 1)
+        self.magi.contract_errors = {}
+        self.run_check()
+        self.assertIn(f"contract {POOL2} reads again", self.out.getvalue())
+
+    def test_a_failed_pool_contract_read_pauses_and_keeps_the_baseline(self):
+        self.baseline()
+        self.magi.contracts[POOL2]["code"] = "v2"
+        self.magi.contract_errors[POOL2] = "timeout"
+        d = self.run_check()
+        self.assertEqual((d.level, d.trading_allowed), (ms.PAUSE, False))
+        self.assertEqual(self.store.watch[f"contract:{POOL2}:code"]["accepted"], f"code-{POOL2}")
+        self.magi.contract_errors = {}
+        self.assertEqual(self.run_check().pools, {POOL2})
+
+    def test_the_contract_alert_prints_once_when_the_check_also_fails(self):
+        self.baseline()
+        self.magi.contract_errors[POOL2] = "timeout"
+        with self.balances_down():
+            for _ in range(3):
+                self.assertEqual(self.guarded().level, ms.PAUSE)
+        self.assertEqual(self.out.getvalue().count(f"ALERT: Magi contract {POOL2}"), 1)
+
+    def test_a_candidate_is_kept_when_a_later_read_fails(self):
+        # Cycle 1 reads the pool empty and moves the cursor past the deposit.
+        # Cycle 2 reads it as a pool, but the balance read fails, so its
+        # position is not saved. Cycle 3 must track it without a full scan.
+        self.magi.txs.append(deposit_tx("t2", 200, POOL))
+        self.magi.pools[POOL2] = {}
+        self.run_check()
+        self.magi.pools[POOL2] = pool_state(a1="hive", lp=7_000)
+        with self.balances_down():
+            self.assertEqual(self.guarded().level, ms.PAUSE)
+        self.assertIn(POOL2, self.store.scan["candidates"])
+        self.assertNotIn(POOL2, self.store.registry)
+        self.run_check(now=NOW + timedelta(hours=1))
+        self.assertEqual(self.store.registry[POOL2]["first_tx"], "t1")
+        self.assertEqual(self.store.scan["candidates"], {})
+        self.assertEqual(self.magi.scans, [0, 200, 200])
+
+    def test_lp_that_vanishes_as_the_code_changes_is_a_finding(self):
+        self.baseline()
+        self.magi.pools[POOL2] = pool_state(a1="hive", lp=0)
+        self.magi.contracts[POOL2]["code"] = "v2"
+        d = self.run_check()
+        self.assertEqual((d.level, d.pools), (ms.EXIT_POOL, {POOL2}))
+        self.assertIn("ALERT: Magi safety level exit_pool", ms.level_alert(d))
+        self.assertEqual(self.removals(d), [])
+
+    def test_vanished_lp_is_a_finding_after_a_failed_contract_read(self):
+        # The LP reads 0 and is saved while the contract read fails. The code
+        # change shows one cycle later and must still raise the level.
+        self.baseline()
+        self.magi.pools[POOL2] = pool_state(a1="hive", lp=0)
+        self.magi.contracts[POOL2]["code"] = "v2"
+        self.magi.contract_errors[POOL2] = "timeout"
+        self.assertEqual(self.run_check().level, ms.PAUSE)
+        self.assertEqual(self.store.positions[POOL2]["lp"], 0)
+        self.magi.contract_errors = {}
+        d = self.run_check()
+        self.assertEqual((d.level, d.pools), (ms.EXIT_POOL, {POOL2}))
+
+    def test_a_missing_contract_record_is_a_failed_read(self):
+        # Magi answers an id it does not hold with no row and no error. That is
+        # a failed read: pause, alert once, keep the baseline, read again
+        # (ruling of 2026-12-22). It is never a contract change.
+        self.baseline()
+        for cid in (ROUTER, CORE, ms.TOKEN_ID):
+            with self.subTest(cid=cid):
+                record = self.magi.contracts.pop(cid)
+                for _ in range(2):
+                    d = self.guarded()
+                    self.assertEqual((d.level, d.positions), (ms.PAUSE, {}))
+                self.assertNotIn(ms.HOLD_ITEM, self.store.watch)
+                self.assertEqual(self.store.watch[f"contract:{cid}:code"]["accepted"],
+                                 f"code-{cid}")
+                self.assertEqual(self.out.getvalue().count(f"ALERT: Magi contract {cid}"), 1)
+                self.magi.contracts[cid] = record
+                self.assertTrue(self.guarded().trading_allowed)
+                self.assertIn(f"contract {cid} reads again", self.out.getvalue())
+
+    def test_a_missing_pool_record_pauses_without_an_exit(self):
+        self.baseline()
+        del self.magi.contracts[POOL2]
+        d = self.run_check()
+        self.assertEqual((d.level, d.pools), (ms.PAUSE, set()))
+        self.assertNotIn(ms.HOLD_ITEM, self.store.watch)
 
 
 # --- exits --------------------------------------------------------------------------------

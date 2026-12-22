@@ -206,7 +206,10 @@ and the router exit would have left them in place.
   required (active) auths. All seven pools found that day pass the filter.
 - **One read never loses a pool.** A contract that took a deposit but reads
   with no assets stays a candidate and is read again each cycle, for up to 3
-  reads. The check reads the whole transaction history again every 24 hours.
+  reads. The check reads the whole transaction history again every 24 hours,
+  and then gives each dropped contract 3 more reads (ruling of 2026-12-22).
+  A candidate leaves the scan state only in the transaction that saves its
+  position, so a read that fails later in the cycle never loses it.
   A router deposit that names no pool prints `ALERT: Magi deposit <trx> names
   no pool in its ledger` once.
 - **An unreadable pool is skipped, not the whole check** (ruling of
@@ -216,6 +219,14 @@ and the router exit would have left them in place.
   its stored exposure, and plans no removal from it until it reads again. The
   other pools' exits go on. Before, one failed pool read paused the check and
   planned no exit at all.
+- **A failed contract read pauses, and never counts as a change** (ruling of
+  2026-12-22, second PR #146 review). Magi answers `findContract` for an
+  unknown id with no row and no error. The check took that answer as empty
+  code and owner, so an empty answer for the router set `exit_all_pools`. Now
+  the check pauses, keeps the baseline and reads again next cycle. It prints
+  `ALERT: Magi contract <id> (<role>) could not be read` once. For a pool, the
+  exits go on. For the LasseCash core, its token or the router, the check
+  ends and plans no exit that cycle.
 - **The exits are a hierarchy.** A change to one pool's contract empties that
   pool (`exit_pool`). A change that reaches every pool (the router, contract
   execution in a node release, an unreadable release) empties every tracked
@@ -228,6 +239,13 @@ and the router exit would have left them in place.
 - **The LasseCash core pool is never exited.** Its liquidity rewards are
   time-weighted. A change to the core contract stops trading only. An id of
   the core, its token or the router in `magi_safety.pools` is ignored.
+- **An update queued before LP appears is a finding.** The check raises
+  `exit_pool` in the cycle where it first sees LP in a pool that has an update
+  queued, also when that update is already the baseline. Before, the check
+  raised nothing until the new code was live.
+- **LP that vanishes in the cycle of a contract change is a finding.** A pool
+  counts as exposed when the account held LP in the last reading, not only
+  when it holds LP now.
 - **A change to a pool without LP is not a finding.** The check still watches
   the pool and takes the new value as baseline. The trade pool is the
   exception: a change to it stops trading even without LP.
