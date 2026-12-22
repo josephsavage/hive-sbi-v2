@@ -590,6 +590,7 @@ class MagiReadTests(unittest.TestCase):
 
     def test_account_transactions_reads_calls_and_ledger_dedupes_and_pages(self):
         deposit = {"id": "t1", "anchr_height": "70", "status": "CONFIRMED",
+                   "required_auths": ["hive:sbi-tokens"],
                    "ops": [{"type": "call", "data": {"contract_id": "router", "action": "execute",
                                                      "payload": '{"type":"deposit"}'}},
                            {"type": "transfer", "data": {"amount": 5}}],
@@ -598,11 +599,13 @@ class MagiReadTests(unittest.TestCase):
         magi, post = client({"findTransaction": [deposit, other]}, {"findTransaction": [other]})
         records = magi.account_transactions(ACCOUNT, 55, page_size=2)
         self.assertEqual(records, [
-            {"trx_id": "t1", "height": 70, "status": "CONFIRMED",
+            {"trx_id": "t1", "height": 70, "status": "CONFIRMED", "auths": ["hive:sbi-tokens"],
              "calls": [("router", "execute", '{"type":"deposit"}')],
              "ledger_to": ["contract:router", "contract:pool"]},
-            {"trx_id": "t2", "height": 60, "status": "UNCONFIRMED", "calls": [], "ledger_to": []},
+            {"trx_id": "t2", "height": 60, "status": "UNCONFIRMED", "auths": [], "calls": [],
+             "ledger_to": []},
         ])
+        self.assertIn("required_auths", post.calls[0]["query"])
         self.assertEqual([(c["variables"]["a"], c["variables"]["f"], c["variables"]["o"])
                           for c in post.calls], [("hive:sbi-tokens", 55, 0), ("hive:sbi-tokens", 55, 2)])
 

@@ -87,6 +87,7 @@ class FakeMagi:
         self.txs = []
         self.tx_error = None
         self.scans = []
+        self.state_errors = {}
 
     def node_info(self, url):
         info = self.nodes.get(url)
@@ -105,6 +106,8 @@ class FakeMagi:
 
     def get_state(self, cid, keys, encoding=None):
         assert encoding == "hex"
+        if cid in self.state_errors:
+            raise MagiError(self.state_errors[cid])
         return dict(self.pools[cid])
 
     def token_balance(self, token_id, account):
@@ -880,16 +883,16 @@ POOL2 = "vsc1BoaniA5HW56GuQy6pVdoZfMcVaaDfnC8kp"    # HBD/HIVE, reached through 
 NOT_POOL = "vsc1NotAPool"
 
 
-def deposit_tx(trx, height, pool, status="CONFIRMED", kind="deposit"):
+def deposit_tx(trx, height, pool, status="CONFIRMED", kind="deposit", signer=ACCOUNT):
     """A router execute call; the ledger pays the router and the pool, as on chain."""
-    return {"trx_id": trx, "height": height, "status": status,
+    return {"trx_id": trx, "height": height, "status": status, "auths": [f"hive:{signer}"],
             "calls": [(ROUTER, "execute", json.dumps({"type": kind, "asset0": "hbd",
                                                        "asset1": "hive"}))],
             "ledger_to": [f"contract:{ROUTER}", f"contract:{pool}", f"hive:{ACCOUNT}"]}
 
 
-def add_liquidity_tx(trx, height, contract):
-    return {"trx_id": trx, "height": height, "status": "CONFIRMED",
+def add_liquidity_tx(trx, height, contract, signer=ACCOUNT):
+    return {"trx_id": trx, "height": height, "status": "CONFIRMED", "auths": [f"hive:{signer}"],
             "calls": [(contract, "add_liquidity", "573532082517|195839000")],
             "ledger_to": [f"contract:{contract}"]}
 
@@ -927,16 +930,18 @@ class DiscoveryTests(unittest.TestCase):
         magi.tx_error = "indexer down"
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            found, scan = ms.discover_pools(magi, safety(), {"block": 70, "failing": False})
-            found2, scan2 = ms.discover_pools(magi, safety(), scan)
+            start = {"block": 70, "failing": False, "full_at": NOW.isoformat()}
+            found, scan = ms.discover_pools(magi, safety(), start, NOW)
+            found2, scan2 = ms.discover_pools(magi, safety(), scan, NOW)
             magi.tx_error = None
             magi.txs = [deposit_tx("t1", 80, POOL2)]
-            found3, scan3 = ms.discover_pools(magi, safety(), scan2)
-        self.assertEqual((found, scan), ({}, {"block": 70, "failing": True}))
-        self.assertEqual(scan2, {"block": 70, "failing": True})
+            found3, scan3 = ms.discover_pools(magi, safety(), scan2, NOW)
+        self.assertEqual((found, scan), ({}, {**start, "failing": True}))
+        self.assertEqual(scan2, {**start, "failing": True})
         self.assertEqual(out.getvalue().count("ALERT:"), 1)
         self.assertIn("pool discovery recovered", out.getvalue())
-        self.assertEqual((found3, scan3), ({POOL2: "t1"}, {"block": 80, "failing": False}))
+        self.assertEqual(found3, {POOL2: "t1"})
+        self.assertEqual((scan3["block"], scan3["failing"]), (80, False))
         self.assertEqual(magi.scans, [70, 70, 70])
 
 
@@ -975,7 +980,7 @@ class PoolHierarchyTests(unittest.TestCase):
         self.assertEqual(self.store.watch[f"contract:{POOL2}:code"]["accepted"], f"code-{POOL2}")
         # The first scan reads the whole history; later scans start at the newest block.
         self.assertEqual(self.magi.scans, [0, 100])
-        self.assertEqual(self.store.scan, {"block": 100, "failing": False})
+        self.assertEqual((self.store.scan["block"], self.store.scan["failing"]), (100, False))
 
     def test_a_pool_upgrade_exits_only_that_pool(self):
         self.baseline()
@@ -1044,7 +1049,7 @@ class PoolHierarchyTests(unittest.TestCase):
         d = self.run_check()
         self.run_check()
         self.assertEqual(self.removals(d), sorted([POOL, POOL2]))
-        self.assertEqual(self.store.scan, {"block": 100, "failing": True})
+        self.assertEqual((self.store.scan["block"], self.store.scan["failing"]), (100, True))
         self.assertEqual(self.out.getvalue().count("ALERT: Magi pool discovery failed"), 1)
 
     def test_a_pool_with_no_earlier_reading_waits_one_cycle(self):
@@ -1062,6 +1067,131 @@ class PoolHierarchyTests(unittest.TestCase):
         self.assertIn("no earlier reading", status[POOL2].reason)
         d = self.run_check()
         self.assertEqual(self.removals(d), sorted([POOL, POOL2]))
+
+    # --- review of PR #146: F1, F2, F3 and F7 -----------------------------------------
+    def add_pool(self, pool_id, lp=9_000):
+        self.magi.contracts[pool_id] = {"code": f"code-{pool_id}", "owner": "vsc.dao"}
+        self.magi.pools[pool_id] = pool_state(a1="hive", lp=lp)
+
+    def test_the_discovery_alert_prints_once_when_the_check_also_fails(self):
+        # Magi is down: the transaction read and the balance read both fail, so
+        # the check ends early each cycle. The failing flag is saved before the
+        # balance read, so the alert does not repeat (money-safety.md section 4).
+        self.baseline()
+        self.magi.tx_error = "all nodes down"
+
+        def down(account):
+            raise MagiError("all nodes down")
+
+        self.magi.account_balances = down
+        for minutes in (10, 20, 30):
+            with self.store.patched(), contextlib.redirect_stdout(self.out):
+                d = ms.guarded_check(FakeDB(), self.magi, safety(), risk(),
+                                     NOW + timedelta(minutes=minutes), no_fetch, self.risk_check)
+            self.assertEqual(d.level, ms.PAUSE)
+        self.assertEqual(self.out.getvalue().count("ALERT: Magi pool discovery failed"), 1)
+        self.assertTrue(self.store.scan["failing"])
+        self.assertEqual(self.store.scan["block"], 100)
+
+    def test_a_deposit_pool_read_empty_once_is_tracked_next_cycle(self):
+        # A node answers the new pool's state with nothing on the cycle that
+        # finds the deposit. The pool stays a candidate and is tracked next cycle.
+        self.magi.pools[POOL2] = {}
+        self.assertEqual(self.run_check().level, ms.PAUSE)
+        self.assertNotIn(POOL2, self.store.registry)
+        self.assertEqual(self.store.scan["candidates"][POOL2], {"first_tx": "t1", "misses": 1})
+        self.magi.pools[POOL2] = pool_state(a1="hive", lp=7_000)
+        self.magi.pending[ROUTER] = [{"code": "x", "activation_height": 5}]
+        self.run_check()
+        self.assertEqual(self.store.registry[POOL2]["first_tx"], "t1")
+        self.assertEqual(self.store.scan["candidates"], {})
+        d = self.run_check()
+        self.assertEqual(self.removals(d), sorted([POOL, POOL2]))
+
+    def test_a_contract_that_never_reads_as_a_pool_is_dropped_after_three_reads(self):
+        self.magi.pools[NOT_POOL] = {}
+        self.magi.txs.append(deposit_tx("t2", 101, NOT_POOL))
+        for _ in range(ms.CANDIDATE_READS):
+            self.run_check()
+        self.assertNotIn(NOT_POOL, self.store.scan["candidates"])
+        self.assertEqual(self.store.scan["not_pools"], [NOT_POOL])
+        reads = []
+        self.magi.get_state = lambda cid, keys, encoding=None: reads.append(cid) or {}
+        self.run_check(now=NOW + timedelta(hours=25))   # a full rescan finds t2 again
+        self.assertNotIn(NOT_POOL, reads)
+
+    def test_a_router_deposit_with_no_pool_alerts_once(self):
+        lost = {**deposit_tx("t2", 101, POOL2), "ledger_to": [f"contract:{ROUTER}"]}
+        self.magi.txs.append(lost)
+        self.baseline()
+        self.run_check(now=NOW + timedelta(hours=25))   # the full rescan reads t2 again
+        self.assertEqual(self.out.getvalue().count("ALERT: Magi deposit t2 names no pool"), 1)
+        self.assertEqual(self.store.scan["unnamed"], ["t2"])
+
+    def test_a_full_rescan_finds_a_deposit_below_the_cursor(self):
+        # An incremental scan starts at the cursor (block 100). A deposit that
+        # the index shows at block 60 only later is found by the daily full scan.
+        pool3 = "vsc1Pool3"
+        self.add_pool(pool3)
+        self.baseline()
+        self.magi.txs.append(deposit_tx("t3", 60, pool3))
+        self.run_check(now=NOW + timedelta(hours=1))
+        self.assertNotIn(pool3, self.store.registry)
+        self.run_check(now=NOW + timedelta(hours=25))
+        self.assertEqual(self.store.registry[pool3]["first_tx"], "t3")
+        self.assertEqual(self.magi.scans[-2:], [100, 0])
+
+    def test_a_deposit_the_account_did_not_sign_is_not_a_pool(self):
+        # findTransaction(byAccount) also lists transactions other accounts
+        # signed. A contract named only in such a transaction is never tracked.
+        bait = "vsc1Bait"
+        self.add_pool(bait)
+        self.magi.txs.append(add_liquidity_tx("t9", 102, bait, signer="mallory"))
+        self.magi.txs.append(deposit_tx("t8", 103, bait, signer="mallory"))
+        self.baseline()
+        self.assertNotIn(bait, self.store.registry)
+        self.assertEqual(ms.deposit_pools(self.magi.txs, safety()), {POOL2: "t1"})
+
+    def test_a_stored_pool_read_empty_keeps_its_row_and_exposure(self):
+        # The node answers a stored pool's state with nothing in the cycle its
+        # code changes. The row stays, the pool stays exposed, and the change
+        # still sets exit_pool. The removal waits until the pool reads again.
+        self.baseline()
+        self.magi.pools[POOL2] = {}
+        self.magi.contracts[POOL2]["code"] = "v2"
+        d = self.run_check()
+        self.assertEqual((d.level, d.pools), (ms.EXIT_POOL, {POOL2}))
+        self.assertEqual(self.store.positions[POOL2]["lp"], 7_000)
+        self.assertEqual(self.removals(d), [])
+        self.assertEqual(self.out.getvalue().count(f"ALERT: Magi pool {POOL2} could not be read"), 1)
+        self.magi.pools[POOL2] = pool_state(a1="hive", lp=7_000)
+        d = self.run_check()
+        self.assertEqual(self.removals(d), [POOL2])
+
+    def test_one_unreadable_pool_does_not_stop_the_other_exits(self):
+        # Ruling of 2026-12-21 (PR #146 review, Q1): skip the pool that cannot
+        # be read, alert once, and exit the pools that read.
+        self.baseline()
+        self.magi.state_errors[POOL2] = "GraphQL error: resolver failed"
+        self.magi.pending[ROUTER] = [{"code": "x", "activation_height": 5}]
+        d = self.run_check()
+        self.assertEqual(d.level, ms.EXIT_ALL_POOLS)
+        self.assertFalse(d.trading_allowed)
+        self.assertEqual(self.removals(d), [POOL])
+        self.run_check()
+        self.assertEqual(self.out.getvalue().count(f"ALERT: Magi pool {POOL2} could not be read"), 1)
+        self.assertIn(f"pool {POOL2} still unreadable", self.out.getvalue())
+        del self.magi.state_errors[POOL2]
+        d = self.run_check()
+        self.assertIn(f"pool {POOL2} reads again", self.out.getvalue())
+        self.assertEqual(self.removals(d), sorted([POOL, POOL2]))
+
+    def test_an_unreadable_pool_pauses_trading(self):
+        self.baseline()
+        self.magi.state_errors[POOL2] = "timeout"
+        d = self.run_check()
+        self.assertEqual(d.level, ms.PAUSE)
+        self.assertFalse(d.trading_allowed)
 
 
 # --- exits --------------------------------------------------------------------------------

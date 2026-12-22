@@ -122,7 +122,17 @@ ALERT: Magi safety level <level> (<how it ends>): <latest reason>
 ```
 
 An exit level repeats every cycle while the hold stands. Each cycle plans the
-exits again from fresh positions, so an emptied pool produces no new step.
+exits again from fresh positions, so an emptied pool produces no new step. A
+pool that cannot be read in a cycle gets no step in that cycle (see
+[3.1](#31-tracked-pools)).
+
+**A hold saved before 2026-12-21 at level 4** (`exit_altera` then) named only
+the pools in `magi_safety.pools`. After the deploy of the pool registry, the
+same level 4 is `exit_all_pools`, and its exits cover every tracked pool with
+LP. The first cycle reads the newly found pools for the first time, so their
+removals are `SKIPPED`. From the second cycle, turning `magi_safety.act` on
+while such a hold stands removes the account's LP from every tracked pool. On
+2026-12-21 that was seven pools.
 **The job never adds liquidity back.** After an exit, the operator re-adds
 liquidity by hand.
 
@@ -141,8 +151,13 @@ list from four sources:
 The job finds deposits this way:
 
 - It reads the account's Magi transactions with `findTransaction`, from the
-  block in the `magi_watch` row `state:pool_scan`. The first scan reads the
-  whole history.
+  block in the `magi_watch` row `state:pool_scan`. Once every 24 hours it
+  reads the whole history again (621 transactions, 7 pages, on 2026-12-21),
+  so a deposit that a scan from the cursor passed over is still found. The
+  first scan reads the whole history.
+- Only transactions that the account signed with its active key count. The
+  listing also holds transactions that other keys or accounts signed, such
+  as votes with the posting key and payouts to the account.
 - A router `execute` call with payload type `deposit` names an asset pair,
   not a pool. The pool is the contract that the transaction's ledger pays,
   other than the router.
@@ -150,8 +165,13 @@ The job finds deposits this way:
 - Only `CONFIRMED` transactions count. The cursor stays at the oldest
   transaction that is not final yet, so a deposit that confirms later is
   still found.
-- A contract that takes a deposit but does not name two assets is not a pool,
-  and the job does not track it.
+- A router deposit whose ledger pays no contract but the router names no
+  pool. The job prints `ALERT: Magi deposit <trx> names no pool in its
+  ledger` once for that transaction.
+- A contract that takes a deposit but does not name two assets is a
+  candidate, not a tracked pool. The job reads it again each cycle and
+  tracks it as soon as it names two assets. After 3 reads with no assets, the
+  job stops reading it. One empty answer from a node never drops a pool.
 
 The job never tracks the LasseCash core contract, its token or the router as
 pools. The core contract holds the LasseCash core pool, and the account holds
@@ -163,7 +183,23 @@ one of these contracts is ignored.
 When the transaction read fails, the job prints `ALERT: Magi pool discovery
 failed` once, and then a routine line each cycle until the read recovers. The
 cycle goes on with the pools already in `magi_positions`, and the cursor
-stays.
+stays. The job saves this alert state before it reads anything else, so a
+cycle that fails later does not repeat the alert.
+
+When the state read of one tracked pool fails, or a pool already in
+`magi_positions` reads with no assets, the job skips that pool for the cycle
+(ruling of 2026-12-21):
+
+- It prints `ALERT: Magi pool <id> could not be read` once, a routine line
+  each cycle while the read keeps failing, and `pool <id> reads again` when
+  it recovers.
+- Trading pauses for the cycle.
+- The pool keeps its `magi_positions` row and its exposure from that row.
+  The job still watches the pool's contract, so a change to it still raises
+  the level.
+- The job plans no removal from that pool until it reads again, because a
+  removal from a stale LP figure is a blind exit. The other pools' exits go
+  on.
 
 The job reads every tracked pool each cycle and watches its code, owner and
 queued updates. A change to a pool that is not exposed becomes the baseline
@@ -196,6 +232,7 @@ next cycle.
 | First run: `magi_watch` holds no baseline | `pause` | None. The job records every watched value as the accepted baseline. |
 | Fewer than `magi_safety.min_nodes` Magi nodes answer | `pause` | None |
 | A Magi read fails during the check | `pause` | None |
+| The state read of one tracked pool fails | `pause` | None. The job skips that pool and checks the others; see [3.1](#31-tracked-pools). |
 | Any other error in the check | `stop` | Manual |
 | The database fails while the job reads or saves the hold | `stop` | Not saved. The next cycle decides again. |
 | A watch item appears that the baseline lacks, such as a new address or a new contract id | `none` | None. The job accepts the new item as baseline without a finding. |
@@ -568,6 +605,8 @@ Search the journal with `journalctl -u sbirunner | grep ALERT`.
 | `ALERT: Magi exit withdraw <asset>: ... needs manual withdrawal` | Arbitrage | A bridged asset passed every exit check. Repeats every 6 hours. | Withdraw the asset by hand. |
 | `ALERT: Magi exit: <asset> balance unreadable` | Arbitrage | The job could not read a bridged balance. The other steps went out. | Check the token id and the Magi nodes. |
 | `ALERT: Magi pool discovery failed` | Arbitrage | The job could not read the account's Magi transactions. It tracks only the pools already known. Prints once, when the failure starts. | Check the Magi nodes. A deposit made during the failure is found when the read recovers. |
+| `ALERT: Magi pool <id> could not be read` | Arbitrage | The state read of one tracked pool failed, or a known pool read with no assets. Trading pauses, and that pool's removal waits. The other pools' exits go on. Prints once, when the failure starts. | Check the Magi nodes and the pool contract. The job prints `pool <id> reads again` when it recovers. |
+| `ALERT: Magi deposit <trx> names no pool in its ledger` | Arbitrage | A confirmed router deposit by the account names no pool contract, so the job cannot track the LP it made. Prints once per transaction. | Find the pool by hand and add its id to `magi_safety.pools`. |
 | `ALERT: FAILED Magi exit` | Arbitrage | A live exit step ended `FAILED`. The next cycle plans it again. | Read `magi_exit_log.error_message`. |
 | `ALERT: stuck ... Magi exit` | Arbitrage | A live exit row is unsettled 6 hours after the send. | Find the transaction on chain. |
 | `ALERT: stuck ... LASSECASH arbitrage trip` | Arbitrage | A round trip is unsettled after 6 hours. Trading is blocked. | Find the transaction on chain. |

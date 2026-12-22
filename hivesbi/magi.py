@@ -319,98 +319,110 @@ class MagiClient:
                     continue
         return {"status": status, "height": height, "errors": errors}
 
+    # The filters of findTransaction that _find_transactions pages, and the
+    # GraphQL variable each one binds (callers' tests read the variables).
+    _FIND_FILTERS = {"byContract": "c", "byAccount": "a"}
+
+    def _find_transactions(self, by, value, fields, from_block, page_size, max_pages):
+        """Return the findTransaction rows for one filter since Hive block `from_block`.
+
+        by is "byContract" or "byAccount"; fields is the GraphQL selection of
+        each row. findTransaction lists newest first in pages, so a row that
+        arrives between two pages can repeat: the result is deduped by id.
+        max_pages stops a runaway listing with a MagiError. contract_calls and
+        account_transactions both read through here, so one paging rule
+        serves both jobs (ruling of 2026-12-21, reuse-helpers-not-copies).
+        """
+        var = self._FIND_FILTERS[by]
+        query = (f"query(${var}: String!, $f: Uint64!, $o: Int!, $l: Int!) "
+                 "{ findTransaction(filterOptions: "
+                 f"{{{by}: ${var}, fromBlock: $f, offset: $o, limit: $l}}) "
+                 f"{{ {fields} }} }}")
+        rows, seen = [], set()
+        for page in range(max_pages):
+            data = self.query(query, {var: value, "f": from_block, "o": page * page_size,
+                                      "l": page_size})
+            page_rows = data.get("findTransaction") or []
+            for row in page_rows:
+                if row.get("id") in seen:
+                    continue
+                seen.add(row.get("id"))
+                rows.append(row)
+            if len(page_rows) < page_size:
+                return rows
+        raise MagiError(f"findTransaction listing exceeded {max_pages} pages")
+
     def contract_calls(self, contract_id, from_block, actions, page_size=100, max_pages=50):
         """Return calls of `actions` to the contract since Hive block `from_block`.
 
         Each item is {"trx_id", "height", "timestamp", "status", "account",
         "action", "payload"}. account is the first required auth, as Magi
         records it ("hive:<name>"); timestamp is the anchor time (anchr_ts).
-        findTransaction lists newest first in pages, so a call that arrives
-        between two pages can repeat: the result is deduped by (trx_id, op
-        index). max_pages stops a runaway listing with a MagiError.
+        The listing is paged and deduped by _find_transactions.
         """
         wanted = set(actions)
         calls = []
-        seen = set()
-        for page in range(max_pages):
-            data = self.query(
-                "query($c: String!, $f: Uint64!, $o: Int!, $l: Int!) "
-                "{ findTransaction(filterOptions: "
-                "{byContract: $c, fromBlock: $f, offset: $o, limit: $l}) "
-                "{ id anchr_height anchr_ts status required_auths ops { type data } } }",
-                {"c": contract_id, "f": from_block, "o": page * page_size, "l": page_size},
-            )
-            records = data.get("findTransaction") or []
-            for record in records:
-                auths = record.get("required_auths") or []
-                height = record.get("anchr_height")
-                for index, op in enumerate(record.get("ops") or []):
-                    call = op.get("data") or {}
-                    if (
-                        op.get("type") != "call"
-                        or call.get("contract_id") != contract_id
-                        or call.get("action") not in wanted
-                    ):
-                        continue
-                    marker = (record.get("id"), index)
-                    if marker in seen:
-                        continue
-                    seen.add(marker)
-                    calls.append({
-                        "trx_id": record.get("id"),
-                        "height": int(height) if height not in (None, "") else None,
-                        "timestamp": record.get("anchr_ts"),
-                        "status": record.get("status"),
-                        "account": auths[0] if auths else None,
-                        "action": call.get("action"),
-                        "payload": call.get("payload"),
-                    })
-            if len(records) < page_size:
-                return calls
-        raise MagiError(f"findTransaction listing exceeded {max_pages} pages")
+        rows = self._find_transactions(
+            "byContract", contract_id,
+            "id anchr_height anchr_ts status required_auths ops { type data }",
+            from_block, page_size, max_pages)
+        for record in rows:
+            auths = record.get("required_auths") or []
+            height = record.get("anchr_height")
+            for op in record.get("ops") or []:
+                call = op.get("data") or {}
+                if (
+                    op.get("type") != "call"
+                    or call.get("contract_id") != contract_id
+                    or call.get("action") not in wanted
+                ):
+                    continue
+                calls.append({
+                    "trx_id": record.get("id"),
+                    "height": int(height) if height not in (None, "") else None,
+                    "timestamp": record.get("anchr_ts"),
+                    "status": record.get("status"),
+                    "account": auths[0] if auths else None,
+                    "action": call.get("action"),
+                    "payload": call.get("payload"),
+                })
+        return calls
 
     def account_transactions(self, account, from_block, page_size=100, max_pages=200):
         """Return the account's Magi transactions since Hive block `from_block`.
 
-        Each item is {"trx_id", "height", "status", "calls", "ledger_to"}.
-        calls lists (contract_id, action, payload) for each call op; ledger_to
-        lists the `to` address of each ledger event. findTransaction lists
-        newest first in pages, so a transaction that arrives between two pages
-        can repeat: the result is deduped by trx_id. max_pages stops a runaway
-        listing with a MagiError. The query shape was checked against
-        api.okinoko.io on 2026-12-21.
+        Each item is {"trx_id", "height", "status", "auths", "calls",
+        "ledger_to"}. auths lists the transaction's required (active) auths,
+        as Magi records them ("hive:<name>"). calls lists (contract_id,
+        action, payload) for each call op; ledger_to lists the `to` address
+        of each ledger event. The listing holds transactions that other
+        accounts signed too (a vote signed with the posting key, a payout to
+        the account), so a caller that acts on the account's own deposits
+        checks auths. The query shape was checked against api.okinoko.io on
+        2026-12-21.
         """
-        records, seen = [], set()
-        for page in range(max_pages):
-            data = self.query(
-                "query($a: String!, $f: Uint64!, $o: Int!, $l: Int!) "
-                "{ findTransaction(filterOptions: "
-                "{byAccount: $a, fromBlock: $f, offset: $o, limit: $l}) "
-                "{ id anchr_height status ops { type data } ledger { to } } }",
-                {"a": qualify(account), "f": from_block, "o": page * page_size, "l": page_size},
-            )
-            rows = data.get("findTransaction") or []
-            for row in rows:
-                if row.get("id") in seen:
-                    continue
-                seen.add(row.get("id"))
-                height = row.get("anchr_height")
-                calls = []
-                for op in row.get("ops") or []:
-                    call = op.get("data") or {}
-                    if op.get("type") == "call":
-                        calls.append((call.get("contract_id"), call.get("action"),
-                                      call.get("payload")))
-                records.append({
-                    "trx_id": row.get("id"),
-                    "height": int(height) if height not in (None, "") else None,
-                    "status": row.get("status"),
-                    "calls": calls,
-                    "ledger_to": [e.get("to") for e in row.get("ledger") or [] if e.get("to")],
-                })
-            if len(rows) < page_size:
-                return records
-        raise MagiError(f"findTransaction listing exceeded {max_pages} pages")
+        records = []
+        rows = self._find_transactions(
+            "byAccount", qualify(account),
+            "id anchr_height status required_auths ops { type data } ledger { to }",
+            from_block, page_size, max_pages)
+        for row in rows:
+            height = row.get("anchr_height")
+            calls = []
+            for op in row.get("ops") or []:
+                call = op.get("data") or {}
+                if op.get("type") == "call":
+                    calls.append((call.get("contract_id"), call.get("action"),
+                                  call.get("payload")))
+            records.append({
+                "trx_id": row.get("id"),
+                "height": int(height) if height not in (None, "") else None,
+                "status": row.get("status"),
+                "auths": list(row.get("required_auths") or []),
+                "calls": calls,
+                "ledger_to": [e.get("to") for e in row.get("ledger") or [] if e.get("to")],
+            })
+        return records
 
     # --- safety-check reads (hivesbi/magi_safety.py) -----------------------------
     # Query shapes from go-vsc-node modules/gql/schema.graphql at commit 8fdaff4

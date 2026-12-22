@@ -198,13 +198,33 @@ and the router exit would have left them in place.
   become rows in `magi_positions`, which is now the registry of tracked pools
   (new columns `source`, `first_tx`, `discovered_at`). When the transaction
   read fails, the check prints `ALERT: Magi pool discovery failed` once and
-  goes on with the stored pools.
+  goes on with the stored pools. The check saves that alert state before
+  its later reads, so a cycle that fails later does not repeat the alert.
+- **Only the account's own deposits count.** `findTransaction` by account
+  also lists transactions that other keys or accounts signed (on 2026-12-21,
+  229 of 621). A deposit counts only when `hive:<account>` is among its
+  required (active) auths. All seven pools found that day pass the filter.
+- **One read never loses a pool.** A contract that took a deposit but reads
+  with no assets stays a candidate and is read again each cycle, for up to 3
+  reads. The check reads the whole transaction history again every 24 hours.
+  A router deposit that names no pool prints `ALERT: Magi deposit <trx> names
+  no pool in its ledger` once.
+- **An unreadable pool is skipped, not the whole check** (ruling of
+  2026-12-21, PR #146 review). When one pool's state read fails, or a known
+  pool reads with no assets, the check prints `ALERT: Magi pool <id> could
+  not be read` once, pauses trading, keeps watching that pool's contract with
+  its stored exposure, and plans no removal from it until it reads again. The
+  other pools' exits go on. Before, one failed pool read paused the check and
+  planned no exit at all.
 - **The exits are a hierarchy.** A change to one pool's contract empties that
   pool (`exit_pool`). A change that reaches every pool (the router, contract
   execution in a node release, an unreadable release) empties every tracked
   pool with LP. That level is renamed `exit_all_pools`. Its stored number is
-  unchanged, so a hold saved before the rename keeps its meaning. The
-  `risk_paths` key `exit_altera` still reads as `exit_all_pools`.
+  unchanged, so a hold saved before the rename stays at the same level. Its
+  exits now cover every tracked pool with LP, not only the pools in
+  `magi_safety.pools`: with `magi_safety.act` on, the router hold of
+  2026-12-21 removes LP from all seven pools from the second cycle after the
+  deploy. The `risk_paths` key `exit_altera` still reads as `exit_all_pools`.
 - **The LasseCash core pool is never exited.** Its liquidity rewards are
   time-weighted. A change to the core contract stops trading only. An id of
   the core, its token or the router in `magi_safety.pools` is ignored.

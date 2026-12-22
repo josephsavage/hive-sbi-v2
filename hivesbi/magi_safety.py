@@ -196,6 +196,13 @@ FINAL_TX_STATUSES = ("CONFIRMED", "FAILED")
 SOURCE_TRADE_POOL = "trade_pool"
 SOURCE_CONFIG = "config"
 SOURCE_DEPOSIT = "deposit"
+# The discovery scan reads the account's whole Magi history this often, so a
+# deposit that an incremental scan passed over is found again. The history
+# held 621 transactions (7 pages) on 2026-12-21.
+FULL_RESCAN_EVERY = timedelta(hours=24)
+# A contract that took a deposit is read this many times before the check
+# decides it is not a dex pool. One empty read never drops a pool.
+CANDIDATE_READS = 3
 
 # A contract-upgrade hold (ruling of 2026-12-18): Magi holds a queued contract
 # update for CONTRACT_UPGRADE_COOLDOWN, and trading resumes RESUME_AFTER_UPGRADE
@@ -1053,40 +1060,72 @@ def is_pool(pos):
 
 
 # --- pool discovery ------------------------------------------------------------------
+def _signed_by_account(record, settings):
+    """True when the account signed the transaction with its active key.
+
+    findTransaction(byAccount) also lists transactions that other keys or
+    accounts signed (a vote with the posting key, a payout to the account).
+    Only the account's own deposits name its pools.
+    """
+    return qualify(settings.account) in (record.get("auths") or [])
+
+
+def _deposit_targets(record, settings):
+    """The contracts one transaction deposited into, or None when it made no deposit.
+
+    A router `execute` call with payload type "deposit" names only the asset
+    pair, so its pool is each contract that the ledger pays, other than the
+    router. A direct `add_liquidity` call names its pool as the called
+    contract. An empty list is a router deposit that names no pool.
+    """
+    targets = None
+    for contract_id, action, payload in record.get("calls") or []:
+        if action == "add_liquidity":
+            targets = (targets or []) + [contract_id]
+        elif action == "execute" and contract_id == settings.router_id:
+            try:
+                kind = json.loads(payload or "{}").get("type")
+            except (TypeError, ValueError, AttributeError):
+                kind = None
+            if kind == "deposit":
+                targets = (targets or []) + [
+                    to.split(":", 1)[1] for to in record.get("ledger_to") or []
+                    if to.startswith("contract:") and to.split(":", 1)[1] != settings.router_id]
+    return targets
+
+
+def _account_deposits(records, settings):
+    """(record, targets) for each CONFIRMED deposit the account signed, oldest first."""
+    for record in sorted(records, key=lambda r: (r.get("height") or 0, r.get("trx_id") or "")):
+        if record.get("status") != "CONFIRMED" or not _signed_by_account(record, settings):
+            continue
+        targets = _deposit_targets(record, settings)
+        if targets is not None:
+            yield record, targets
+
+
 def deposit_pools(records, settings):
     """{pool_id: trx_id} for the pools the account deposited into, from account_transactions().
 
-    Two kinds of call put liquidity in a pool:
-    - a router `execute` call with payload type "deposit". The payload names
-      only the asset pair, so the pool is the contract that the ledger pays,
-      other than the router;
-    - a direct `add_liquidity` call. The pool is the called contract.
-
-    Only CONFIRMED transactions count. The LasseCash core and token and the
-    router are never pools here, so the core pool's liquidity stays in place
-    (ruling of 2026-12-21). trx_id is the earliest deposit seen.
+    Only CONFIRMED transactions that the account signed with its active key
+    count (see _deposit_targets for the two kinds of deposit). The LasseCash
+    core and token and the router are never pools here, so the core pool's
+    liquidity stays in place (ruling of 2026-12-21). trx_id is the earliest
+    deposit seen.
     """
     never = settings.never_exit
     found = {}
-    for record in sorted(records, key=lambda r: (r.get("height") or 0, r.get("trx_id") or "")):
-        if record.get("status") != "CONFIRMED":
-            continue
-        pools = []
-        for contract_id, action, payload in record.get("calls") or []:
-            if action == "add_liquidity":
-                pools.append(contract_id)
-            elif action == "execute" and contract_id == settings.router_id:
-                try:
-                    kind = json.loads(payload or "{}").get("type")
-                except (TypeError, ValueError, AttributeError):
-                    kind = None
-                if kind == "deposit":
-                    pools += [to.split(":", 1)[1] for to in record.get("ledger_to") or []
-                              if to.startswith("contract:")]
-        for pool_id in pools:
+    for record, targets in _account_deposits(records, settings):
+        for pool_id in targets:
             if pool_id and pool_id not in never:
                 found.setdefault(pool_id, record.get("trx_id"))
     return found
+
+
+def unnamed_deposits(records, settings):
+    """trx_ids of the account's router deposits whose ledger pays no contract but the router."""
+    return [record.get("trx_id") for record, targets in _account_deposits(records, settings)
+            if not targets]
 
 
 def next_scan_block(records, from_block):
@@ -1104,19 +1143,24 @@ def next_scan_block(records, from_block):
     return max([from_block] + [r["height"] for r in records if r.get("height")])
 
 
-def discover_pools(magi, settings, scan):
+def discover_pools(magi, settings, scan, now):
     """Scan the account's new transactions for deposits. Returns ({pool_id: trx_id}, scan state).
 
-    scan is the stored cursor, {"block", "failing"}, or None before the first
-    scan (which reads the whole history). A failed read finds nothing new:
-    the check goes on with the pools already in magi_positions, and the cursor
-    stays. ALERT: prints when the scan starts to fail, not on every cycle
-    while it keeps failing, because a failing scan hides only pools that
-    are new.
+    scan is the stored state: {"block", "failing", "full_at", ...}, or None
+    before the first scan. The scan reads from the cursor block, or the whole
+    history when no full scan ran in the last FULL_RESCAN_EVERY. A failed
+    read finds nothing new: the check goes on with the pools already in
+    magi_positions, and the cursor stays. ALERT: prints when the scan starts
+    to fail, not on every cycle while it keeps failing, because a failing
+    scan hides only pools that are new. A router deposit that names no pool
+    alerts once per transaction.
     """
-    scan = scan or {"block": 0, "failing": False}
+    scan = dict(scan or {"block": 0, "failing": False})
+    block = int(scan.get("block") or 0)
+    full_at = scan.get("full_at")
+    full = not full_at or now - datetime.fromisoformat(full_at) >= FULL_RESCAN_EVERY
     try:
-        records = magi.account_transactions(settings.account, int(scan.get("block") or 0))
+        records = magi.account_transactions(settings.account, 0 if full else block)
     except MagiError as exc:
         if not scan.get("failing"):
             print(f"ALERT: Magi pool discovery failed; tracking only the pools already known "
@@ -1126,9 +1170,17 @@ def discover_pools(magi, settings, scan):
         return {}, {**scan, "failing": True}
     if scan.get("failing"):
         print(f"{LOG}: pool discovery recovered")
-    found = deposit_pools(records, settings)
-    return found, {"block": next_scan_block(records, int(scan.get("block") or 0)),
-                   "failing": False}
+    alerted = set(scan.get("unnamed") or [])
+    for trx_id in unnamed_deposits(records, settings):
+        if trx_id not in alerted:
+            print(f"ALERT: Magi deposit {trx_id} names no pool in its ledger; "
+                  f"check by hand which pool holds that LP")
+            alerted.add(trx_id)
+    state = {**scan, "block": next_scan_block(records, block), "failing": False,
+             "unnamed": sorted(alerted)}
+    if full:
+        state["full_at"] = now.isoformat(timespec="seconds")
+    return deposit_pools(records, settings), state
 
 
 def tracked_pools(settings, stored, found):
@@ -1145,6 +1197,70 @@ def tracked_pools(settings, stored, found):
         pools.setdefault(pool_id, SOURCE_DEPOSIT)
     never = settings.never_exit
     return {pid: source for pid, source in pools.items() if pid and pid not in never}
+
+
+def read_tracked_pools(magi, settings, previous, found, scan):
+    """Read every tracked pool once. Returns (positions, unreadable, registry).
+
+    positions: {pool_id: read_pool() result}. unreadable:
+    {pool_id: reason} for a pool whose read raised, or a stored pool that
+    read with no asset names (a node that answers with empty state). The
+    caller skips those pools this cycle and alerts (ruling of 2026-12-21,
+    Q1 of the PR #146 review). registry: {pool_id: {"source", "first_tx"}}
+    for each pool in positions, the fields save_position records.
+
+    A contract that took a deposit but does not read as a dex pool stays a
+    candidate in scan["candidates"] and is read again each cycle. After
+    CANDIDATE_READS such reads it moves to scan["not_pools"] and is not read
+    again. scan is updated in place.
+    """
+    candidates = {pid: dict(c) for pid, c in (scan.get("candidates") or {}).items()}
+    not_pools = set(scan.get("not_pools") or [])
+    for pool_id, trx_id in found.items():
+        if pool_id not in previous and pool_id not in not_pools:
+            candidates.setdefault(pool_id, {"first_tx": trx_id, "misses": 0})
+    first_tx = {pid: c["first_tx"] for pid, c in candidates.items()}
+    first_tx.update(found)
+    positions, unreadable, registry = {}, {}, {}
+    for pool_id, source in tracked_pools(settings, previous, candidates).items():
+        try:
+            pos = read_pool(magi, pool_id, settings.account)
+        except (MagiError, ValueError) as exc:
+            unreadable[pool_id] = f"{type(exc).__name__}: {exc}"
+            continue
+        stored = previous.get(pool_id)
+        if stored and is_pool(stored) and not is_pool(pos):
+            unreadable[pool_id] = "the node answered with no pool state"
+            continue
+        if source == SOURCE_DEPOSIT and pool_id in candidates and not is_pool(pos):
+            misses = candidates[pool_id]["misses"] + 1
+            if misses >= CANDIDATE_READS:
+                print(f"{LOG}: {pool_id} took a deposit but read as no dex pool "
+                      f"{misses} times; not tracked")
+                del candidates[pool_id]
+                not_pools.add(pool_id)
+            else:
+                candidates[pool_id]["misses"] = misses
+            continue
+        candidates.pop(pool_id, None)
+        positions[pool_id] = pos
+        registry[pool_id] = {"source": source, "first_tx": first_tx.get(pool_id)}
+    scan["candidates"] = candidates
+    scan["not_pools"] = sorted(not_pools)
+    return positions, unreadable, registry
+
+
+def alert_unreadable(unreadable, was_unreadable):
+    """ALERT: when a pool becomes unreadable; a routine line while it stays so (money-safety.md section 4)."""
+    was = set(was_unreadable)
+    for pool_id, why in sorted(unreadable.items()):
+        if pool_id in was:
+            print(f"{LOG}: pool {pool_id} still unreadable: {why}")
+        else:
+            print(f"ALERT: Magi pool {pool_id} could not be read; trading pauses and its "
+                  f"removal waits until it reads again: {why}")
+    for pool_id in sorted(was - set(unreadable)):
+        print(f"{LOG}: pool {pool_id} reads again")
 
 
 def price_moved_pct(before, now):
@@ -1585,6 +1701,11 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
     the account holds LP in it, or it is the trade pool. A change to another
     pool becomes the baseline without a finding, so the baseline is current
     if the account deposits there again.
+
+    A pool that cannot be read is skipped this cycle (ruling of 2026-12-21):
+    the check alerts once, pauses trading, keeps watching the pool's
+    contract with its stored exposure, and plans no removal for it until it
+    reads again. The other pools' exits go on.
     """
     with db2.engine.begin() as conn:
         watch = load_watch(conn)
@@ -1592,21 +1713,35 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
         previous = load_positions(conn, settings.account)
         scan = load_scan(conn)
 
-    found, scan = discover_pools(magi, settings, scan)
-    sources = tracked_pools(settings, previous, found)
-    positions = {}
-    for pool_id, source in sources.items():
-        pos = read_pool(magi, pool_id, settings.account)
-        if source == SOURCE_DEPOSIT and pool_id not in previous and not is_pool(pos):
-            print(f"{LOG}: {pool_id} took a deposit but is not a dex pool; not tracked")
-            continue
-        positions[pool_id] = pos
+    stored_scan = scan or {}
+    found, scan = discover_pools(magi, settings, scan, now)
+    positions, unreadable, registry = read_tracked_pools(magi, settings, previous, found, scan)
+    alert_unreadable(unreadable, stored_scan.get("unreadable") or [])
+    scan["unreadable"] = sorted(unreadable)
+    # The alert state (failing, unreadable, unnamed, candidates) is saved now,
+    # so a read that fails later in the cycle cannot repeat an alert next
+    # cycle. The cursor (block, full_at) moves only with the positions, in
+    # the last transaction, so a deposit is never passed over unsaved.
+    with db2.engine.begin() as conn:
+        save_scan(conn, {**scan, "block": stored_scan.get("block", 0),
+                         "full_at": stored_scan.get("full_at")}, now)
+
+    # An unreadable pool that was stored keeps its watch and its stored
+    # exposure, so a change to it still raises the level. Its removal waits
+    # until it reads again: an exit is never planned from a stale LP.
     exposed = {pid for pid, pos in positions.items() if pos["lp"] > 0} | {settings.trade_pool}
-    settings = settings.with_pools(positions, exposed)
-    print(f"{LOG}: tracking {len(positions)} pools, LP in "
-          f"{sum(1 for pos in positions.values() if pos['lp'] > 0)}")
+    exposed |= {pid for pid in unreadable if (previous.get(pid) or {}).get("lp", 0) > 0}
+    watched = [p for p in unreadable if p in previous or p == settings.trade_pool]
+    settings = settings.with_pools(list(positions) + watched, exposed)
+    print(f"{LOG}: tracking {len(positions) + len(unreadable)} pools, LP in "
+          f"{sum(1 for pos in positions.values() if pos['lp'] > 0)}, unreadable "
+          f"{len(unreadable)}")
 
     observed, findings = observe(magi, settings, get)
+    if unreadable:
+        # A failure to read is never a reason to trade.
+        findings.append(Finding(PAUSE, "tracked pool could not be read",
+                                ", ".join(sorted(unreadable))))
     balances = magi.account_balances(settings.account)
 
     first_run = not any(not item.startswith(STATE_PREFIX) for item in watch)
@@ -1661,8 +1796,7 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
         for item, value in accept_now:
             accept_item(conn, item, value, now)
         for pool_id, pos in positions.items():
-            save_position(conn, settings.account, pos, now, source=sources[pool_id],
-                          first_tx=found.get(pool_id))
+            save_position(conn, settings.account, pos, now, **registry[pool_id])
         save_scan(conn, scan, now)
         if expired and not expire_hold(conn, now):
             # An operator made the hold manual after this cycle read it.
