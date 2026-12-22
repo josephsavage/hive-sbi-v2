@@ -111,7 +111,10 @@ docker compose run --rm app pytest tests/test_memo.py tests/test_virtual_tokens.
 Production runs these in order each cycle (see `sbirunner.sh`):
 
 1. `hsbi_store_ops_db.py` — pull new account operations into `sbi_steem_ops`
-2. `hsbi_transfer.py` — process incoming sponsorship transfers
+2. `hsbi_transfer.py` — settle and retry open HBD refunds (`refund_log`), then process
+   incoming transfers. HIVE enrolls. HBD is a unit transfer only: move the units that
+   the sender's shares cover, refund the rest, never enroll. See
+   [docs/refunds.md](docs/refunds.md); `hsbi_refunds.py` records refunds paid by hand
 3. `hsbi_check_delegation.py` — reconcile delegations; on every delegation change or
    new delegation, zero the delegation trx accrual and grant `tokenholders.virtual_tokens`
    (2× delegated HP) instead of legacy voting-weight bonus shares

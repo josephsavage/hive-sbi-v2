@@ -1,5 +1,35 @@
 # Changes from bb3ac15046e999e1ad076d84241186135e084757 to HEAD
 
+## HBD is a unit transfer only, and refunds have a write-ahead row
+
+Rulings of 2026-12-22. Operator page: [docs/refunds.md](docs/refunds.md).
+
+- **HBD never enrolls.** Before, a sender with 0 shares who sent 5 HBD and
+  named another member got the 5 HBD back and also 5 enrolled shares. HBD of 1
+  or more also enrolled when the nominee was not a member, or when it went to
+  `sbi2` to `sbi10`. Now the job moves the units that the sender's shares
+  cover and refunds the rest. HBD that names no valid unit transfer goes to
+  `transaction_memo` with one `ALERT:` line.
+- **The rule starts at `configuration.hbd_unit_only_from`.** The migration sets
+  the time. An older HBD transfer keeps its enrollment in a replay. The switch
+  is a time and not a block, because a `transaction_memo` row has no block.
+- **Refunds use `refund_log`,** one row per attempt, written before any share
+  moves (`hivesbi/refunds.py`). The source op (account and history index)
+  identifies a refund, so a second read of an op refunds nothing.
+  `hsbi_transfer.py` settles open refunds from the Hive history at the start of
+  each run, and retries only a refund that is proven absent, up to 3 attempts.
+- **A refund that the account cannot pay goes to an operator.** The job reads
+  the balance first, signs nothing, and prints one `ALERT:` line.
+  `hsbi_refunds.py` lists those refunds and records a payment made by hand.
+- **The refund memo now ends with `[ref <account>/<index>]`,** so the history
+  search can tell two equal refunds apart.
+- **One op gets one `transaction_memo` row.** Before, each new read of the same
+  op added a row.
+- The history search moved from `hivesbi/lassecash.py` to
+  `hivesbi/chain_history.py`. The LasseCash jobs do not change.
+- Schema: `sql/20261222_refund_log.sql`. Apply it right before the new code
+  runs, because `hsbi_transfer.py` stops without it.
+
 ## LASSECASH cross-pool arbitrage (`hsbi_lassecash_arb.py`)
 
 LASSECASH/HBD trades in two pools on Magi: the LasseCash core contract's own

@@ -21,11 +21,16 @@ from hivesbi.issuance_log import (
     mark_issuance_success as _mark_token_issuance_success,
     record_pending_error as _record_token_issuance_pending_error,
 )
-from hivesbi.issue import TokenIssuer, issue_default_tokens
+from hivesbi import refunds
+from hivesbi.chain_history import chain_time
+from hivesbi.issue import issue_default_tokens
 from hivesbi.memo_parser import MemoParser
 from hivesbi.settings import get_runtime
 
 log = logging.getLogger(__name__)
+
+# Smallest transfer that _handle_point_transfer reads as a unit transfer: 5 units.
+MIN_UNIT_TRANSFER = 0.005
 
 
 def issue_unit_conversion(db2, log_id, recipient, units):
@@ -67,6 +72,7 @@ class ParseAccountHist(list):
         blockchain_instance=None,
         auditStorage=None,
         rshares_per_hbd=None,
+        hbd_unit_only_from=None,
     ):
         self.hive = blockchain_instance or shared_blockchain_instance()
         self.account = Account(account, blockchain_instance=self.hive)
@@ -79,7 +85,9 @@ class ParseAccountHist(list):
         self.memo_parser = MemoParser(blockchain_instance=self.hive)
         self.auditStorage = auditStorage
         self.rshares_per_hbd = rshares_per_hbd
-        self._token_issuers: dict[str, TokenIssuer | None] = {}
+        # From this time on HBD is a unit transfer only and never enrolls
+        # (ruling of 2026-12-22). None applies the rule to every op.
+        self.hbd_unit_only_from = hbd_unit_only_from
         # Default ignored accounts (used as fallback if not provided via config)
         default_excluded = [
             "minnowbooster",
@@ -329,8 +337,54 @@ class ParseAccountHist(list):
             self.transactionOutStorage.add(data)
             return
 
+    def _hbd_unit_only(self, op):
+        """True when the rule that HBD never enrolls covers this op's time."""
+        return self.hbd_unit_only_from is None or (
+            chain_time(op["timestamp"]) >= self.hbd_unit_only_from
+        )
+
+    def _store_unresolved_transfer(self, op, amount, memo, sponsor, sponsee, alert):
+        """Keep a transfer that moved no units and enrolled nobody in transaction_memo.
+
+        Such an op writes no trx row, so hsbi_transfer can read it again in
+        the next run. One op gets one row and one ALERT: line.
+        """
+        if self.transactionStorage.has_op(self.account["name"], op["index"]):
+            print(
+                f"transaction_memo already holds op {self.account['name']}/{op['index']}"
+            )
+            return
+        self.transactionStorage.add(
+            {
+                "index": op["index"],
+                "sender": op["from"],
+                "to": self.account["name"],
+                "memo": memo,
+                "encrypted": False,
+                "referenced_accounts": sponsor + ";" + json.dumps(sponsee),
+                "amount": amount.amount,
+                "amount_symbol": amount.symbol,
+                "timestamp": op["timestamp"],
+            }
+        )
+        if alert:
+            print(
+                f"ALERT: HBD transfer moved no units: from={op['from']} "
+                f"to={self.account['name']} index={op['index']} amount={amount} "
+                f"trx_id={op.get('trx_id')} memo={memo[:100]!r}. Correct the memo in "
+                "transaction_memo and replay it, or refund it by hand"
+            )
+
     def parse_transfer_in_op(self, op):
+        """Enroll one incoming transfer, or keep it in transaction_memo.
+
+        HBD never enrolls from hbd_unit_only_from on. An HBD transfer reaches
+        this method only when _handle_point_transfer did not process it, so it
+        names no valid unit transfer. Dust below MIN_UNIT_TRANSFER prints no
+        ALERT: line, because spam transfers of 0.001 HBD are common.
+        """
         amount = Amount(op["amount"], blockchain_instance=self.hive)
+        hbd_unit_only = amount.symbol == "HBD" and self._hbd_unit_only(op)
         share_type = "Standard"
         index = op["index"]
         account = op["from"]
@@ -364,6 +418,12 @@ class ParseAccountHist(list):
 
         shares = int(amount.amount)
         if processed_memo.lower().replace(",", "  ").replace('"', "") == "":
+            if hbd_unit_only:
+                self._store_unresolved_transfer(
+                    op, amount, processed_memo, account, sponsee,
+                    alert=float(amount) >= MIN_UNIT_TRANSFER,
+                )
+                return
             self.new_transfer_record(
                 index,
                 processed_memo,
@@ -377,19 +437,11 @@ class ParseAccountHist(list):
         [sponsor, sponsee, not_parsed_words, account_error] = (
             self.memo_parser.parse_memo(processed_memo, shares, account)
         )
-        if amount.amount < 1:
-            data = {
-                "index": index,
-                "sender": account,
-                "to": self.account["name"],
-                "memo": processed_memo,
-                "encrypted": False,
-                "referenced_accounts": sponsor + ";" + json.dumps(sponsee),
-                "amount": amount.amount,
-                "amount_symbol": amount.symbol,
-                "timestamp": timestamp,
-            }
-            self.transactionStorage.add(data)
+        if amount.amount < 1 or hbd_unit_only:
+            self._store_unresolved_transfer(
+                op, amount, processed_memo, sponsor, sponsee,
+                alert=hbd_unit_only and float(amount) >= MIN_UNIT_TRANSFER,
+            )
             return
         if amount.symbol == self.hive.hbd_symbol:
             share_type = self.hive.hbd_symbol
@@ -573,7 +625,15 @@ class ParseAccountHist(list):
         self.auditStorage.add(audit_log)
 
     def _handle_point_transfer(self, op):
-        """Process a point transfer and return True if custom handling occurred."""
+        """Process a point transfer and return True if custom handling occurred.
+
+        HBD: move the units that the sender's shares cover and refund the rest
+        (hivesbi.refunds). A full refund is handled too, so the op never
+        reaches the enrollment path. An op before hbd_unit_only_from keeps the
+        old result: it enrolls after a full refund. Its refund goes to an
+        operator, because the code of that time sent refunds without a row and
+        may have paid this one already.
+        """
         rt = get_runtime()
         cfg = rt["cfg"]
         db2 = rt.get("db2")
@@ -585,7 +645,7 @@ class ParseAccountHist(list):
         print(
             f"[PointTransfer] Start: trx_id={trx_id} from={sender} to={op.get('to')} amount={amount_obj}"
         )
-        if amount < 0.005:
+        if amount < MIN_UNIT_TRANSFER:
             print(
                 f"[PointTransfer] Skip small amount (<0.005): trx_id={trx_id} amount={amount}"
             )
@@ -678,27 +738,43 @@ class ParseAccountHist(list):
                 )
                 return False
 
-            transferable_units = min(total_units, max(old_sender_shares, 0))
+            unit_only = self._hbd_unit_only(op)
+            covered_units = max(old_sender_shares, 0)
+            transferable_units = min(total_units, covered_units)
             refunded_units = total_units - transferable_units
+            if op.get("index"):
+                with db2.engine.begin() as conn:
+                    earlier = refunds.refund_for_source(
+                        conn, self.account["name"], op["index"]
+                    )
+                if earlier:
+                    # An earlier read of this op recorded the refund and
+                    # stopped. Move only the units that the refund left.
+                    refunded_units = int(round(float(earlier["amount"]) * 1000))
+                    transferable_units = min(
+                        total_units - refunded_units, covered_units
+                    )
             print(
                 "[PointTransfer] HBD transfer calc: "
                 f"trx_id={trx_id} total_units={total_units} transferable={transferable_units} "
                 f"refunded={refunded_units} sender_shares={old_sender_shares} nominee_shares={old_nominee_shares}"
             )
 
-            # Refund any excess units if transferable units are zero
+            # Commit the refund row before any share moves. A crash after this
+            # point leaves the row, and settle_refunds sends the refund.
+            refund_row = None
+            if refunded_units > 0:
+                refund_row = self._record_refund(
+                    db2, op, sender, refunded_units, amount_obj.symbol, nominee
+                )
+
             if transferable_units <= 0:
                 print(
-                    f"[PointTransfer] Refund all units (no transferable): trx_id={trx_id} refund_units={total_units}"
+                    f"[PointTransfer] Refund all units (no transferable): trx_id={trx_id} refund_units={refunded_units}"
                 )
-                self._refund_excess_transfer(
-                    recipient=sender,
-                    refund_units=total_units,
-                    symbol=amount_obj.symbol,
-                    nominee=nominee,
-                    op=op,
-                )
-                return False
+                if refund_row is not None:
+                    refunds.send_refund(db2, refund_row)
+                return unit_only
 
             sender_member.setdefault("shares", 0)
             nominee_member.setdefault("shares", 0)
@@ -748,57 +824,49 @@ class ParseAccountHist(list):
                     "share_type": "Transfer",
                 }
             )
-            if db2 is not None:
-                # Issue default tokens to the sender if nominee is sbi-tokens.
-                if nominee == "sbi-tokens":
-                    token_recipient = sender
-                    # Guard + intent insert in one transaction: a reprocessed
-                    # transfer op (crash between broadcast and op bookkeeping)
-                    # must not mint the same source transaction twice.
-                    with db2.engine.begin() as conn:
-                        if has_issuance_for_source(
-                            conn, trx_id, UNIT_CONVERSION_RATIONALE
-                        ):
-                            log_id = None
-                        else:
-                            log_id = _insert_pending_token_issuance(
-                                conn,
-                                token_recipient,
-                                transferable_units,
-                                UNIT_CONVERSION_RATIONALE,
-                                source_trx_id=trx_id,
-                            )
-                    if log_id is None:
-                        print(
-                            "[PointTransfer] Skipping duplicate Unit Conversion "
-                            f"issuance: source_trx_id={trx_id}"
-                        )
+            # Issue default tokens to the sender if nominee is sbi-tokens.
+            if nominee == "sbi-tokens":
+                token_recipient = sender
+                # Guard + intent insert in one transaction: a reprocessed
+                # transfer op (crash between broadcast and op bookkeeping)
+                # must not mint the same source transaction twice.
+                with db2.engine.begin() as conn:
+                    if has_issuance_for_source(
+                        conn, trx_id, UNIT_CONVERSION_RATIONALE
+                    ):
+                        log_id = None
                     else:
-                        print(
-                            f"[PointTransfer] Issuing default tokens: source_trx_id={trx_id} "
-                            f"recipient={token_recipient} units={transferable_units}"
+                        log_id = _insert_pending_token_issuance(
+                            conn,
+                            token_recipient,
+                            transferable_units,
+                            UNIT_CONVERSION_RATIONALE,
+                            source_trx_id=trx_id,
                         )
-                        issue_unit_conversion(
-                            db2, log_id, token_recipient, transferable_units
-                        )
-
-                # Refund any excess units if any
-                if refunded_units > 0:
+                if log_id is None:
                     print(
-                        f"[PointTransfer] Refunding excess units: trx_id={trx_id} refund_units={refunded_units}"
+                        "[PointTransfer] Skipping duplicate Unit Conversion "
+                        f"issuance: source_trx_id={trx_id}"
                     )
-                    self._refund_excess_transfer(
-                        recipient=sender,
-                        refund_units=refunded_units,
-                        symbol=amount_obj.symbol,
-                        nominee=nominee,
-                        op=op,
+                else:
+                    print(
+                        f"[PointTransfer] Issuing default tokens: source_trx_id={trx_id} "
+                        f"recipient={token_recipient} units={transferable_units}"
+                    )
+                    issue_unit_conversion(
+                        db2, log_id, token_recipient, transferable_units
                     )
 
+            if refund_row is not None:
                 print(
-                    f"[PointTransfer] Completed HBD transfer: trx_id={trx_id} nominee={nominee} units={transferable_units}"
+                    f"[PointTransfer] Refunding excess units: trx_id={trx_id} refund_units={refunded_units}"
                 )
-                return True
+                refunds.send_refund(db2, refund_row)
+
+            print(
+                f"[PointTransfer] Completed HBD transfer: trx_id={trx_id} nominee={nominee} units={transferable_units}"
+            )
+            return True
 
         # HIVE rshares transfer a.k.a Lovegun point transfer
         old_sender_rshares = sender_member["balance_rshares"]
@@ -847,79 +915,26 @@ class ParseAccountHist(list):
         )
         return True
 
-    def _get_token_issuer(self, account_name: str) -> TokenIssuer | None:
-        issuer = self._token_issuers.get(account_name)
-        if issuer is not None or account_name in self._token_issuers:
-            return issuer
-        try:
-            issuer = TokenIssuer(account_name=account_name)
-        except Exception as exc:
-            log.warning(
-                "Unable to initialize TokenIssuer for %s: %s",
-                account_name,
-                exc,
+    def _record_refund(self, db2, op, recipient, units, symbol, nominee):
+        """Commit the refund row for this op. Returns the row to send, or None.
+
+        None means that nothing goes out now: the op already has a refund row,
+        or an operator pays the refund by hand.
+        """
+        refund_account = (
+            self.cfg.get("refund_issuance") if self.cfg is not None else None
+        ) or self.account["name"]
+        reason = None
+        if not self._hbd_unit_only(op):
+            reason = (
+                "the transfer predates refund_log; check the history of "
+                f"{refund_account} for a refund first"
             )
-            issuer = None
-        self._token_issuers[account_name] = issuer
-        return issuer
-
-    def _refund_excess_transfer(
-        self,
-        recipient: str,
-        refund_units: int,
-        symbol: str,
-        nominee: str,
-        op: dict,
-    ) -> None:
-        if refund_units <= 0:
-            return
-
-        amount_value = round(refund_units / 1000, 3)
-        if amount_value <= 0:
-            return
-
-        issuer_account = self.account["name"]
-        if self.cfg is not None:
-            try:
-                cfg_override = (
-                    self.cfg.get("refund_issuance")
-                    if hasattr(self.cfg, "get")
-                    else self.cfg.get("refund_issuance")  # type: ignore[union-attr]
-                )
-            except AttributeError:
-                cfg_override = None
-            except Exception:
-                cfg_override = None
-            if cfg_override:
-                issuer_account = cfg_override
-
-        issuer = self._get_token_issuer(issuer_account)
-        if issuer is None:
-            log.warning(
-                "Skipping refund of %.3f %s to %s; no issuer for %s",
-                amount_value,
-                symbol,
-                recipient,
-                issuer_account,
-            )
-            return
-
-        memo = (
-            f"Refund: excess {symbol} for share transfer to {nominee}"
-            if nominee
-            else "Refund: excess transfer"
+        row, created = refunds.record_refund(
+            db2, op, self.account["name"], recipient, units, symbol, nominee,
+            refund_account, manual_reason=reason,
         )
-        try:
-            issuer.transfer(recipient, amount_value, asset_symbol=symbol, memo=memo)
-        except Exception as exc:
-            log.warning(
-                "Failed to refund %.3f %s to %s for trx %s: %s",
-                amount_value,
-                symbol,
-                recipient,
-                op.get("trx_id"),
-                exc,
-            )
+        return row if created and not row["manual_due"] else None
 
     def new_transfer_record(
         self,

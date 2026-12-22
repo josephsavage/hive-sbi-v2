@@ -593,6 +593,11 @@ class TransactionMemoDB(object):
             id_list.append(trx["id"])
         return id_list
 
+    def has_op(self, to, index):
+        """True when a row exists for the op at `index` in the history of account `to`"""
+        table = self.db[self.__tablename__]
+        return table.find_one(**{"to": to, "index": index}) is not None
+
     def get_sender(self, sender):
         """Returns all entries for given value"""
         table = self.db[self.__tablename__]
