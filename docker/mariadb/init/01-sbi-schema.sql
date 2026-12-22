@@ -171,6 +171,7 @@ CREATE TABLE `configuration` (
   `mana_pct_target` int(11) DEFAULT 45,
   `max_mana` bigint(20) DEFAULT 1486285070565004,
   `mana_threshold` decimal(5,2) DEFAULT 1.05,
+  `hbd_unit_only_from` datetime DEFAULT NULL,
   PRIMARY KEY (`id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
@@ -493,6 +494,39 @@ CREATE TABLE `pending_refunds` (
   `timestamp` datetime NOT NULL,
   `id` int(11) NOT NULL AUTO_INCREMENT,
   PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
+/*!40101 SET character_set_client = @saved_cs_client */;
+
+--
+-- Table structure for table `refund_log`
+--
+
+DROP TABLE IF EXISTS `refund_log`;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8mb4 */;
+CREATE TABLE `refund_log` (
+  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  `source_account` varchar(16) NOT NULL,
+  `source_index` int(11) DEFAULT NULL,
+  `source_trx_id` varchar(64) DEFAULT NULL,
+  `attempt` tinyint(3) unsigned NOT NULL DEFAULT 1,
+  `recipient` varchar(16) NOT NULL,
+  `amount` decimal(15,3) NOT NULL,
+  `symbol` varchar(5) NOT NULL,
+  `memo` varchar(255) NOT NULL,
+  `sender_account` varchar(16) NOT NULL,
+  `status` enum('PENDING','BROADCAST','CONFIRMED','FAILED') NOT NULL,
+  `manual_due` tinyint(1) NOT NULL DEFAULT 0,
+  `trx_id` varchar(64) DEFAULT NULL,
+  `error_message` text DEFAULT NULL,
+  `broadcast_at` datetime DEFAULT NULL,
+  `created_at` datetime NOT NULL,
+  `updated_at` datetime NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_source_attempt` (`source_account`,`source_index`,`attempt`),
+  KEY `idx_status` (`status`),
+  KEY `idx_manual_due` (`manual_due`),
+  KEY `idx_trx_id` (`trx_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 

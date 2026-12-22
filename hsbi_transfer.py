@@ -3,8 +3,11 @@ import time
 from datetime import datetime, timezone
 
 from nectar.account import Account
+from nectar.amount import Amount
 from nectar.utils import formatTimeString
 
+from hivesbi import refunds
+from hivesbi.chain_history import find_in_history
 from hivesbi.member import Member
 from hivesbi.parse_hist_op import ParseAccountHist
 from hivesbi.settings import get_runtime, make_hive
@@ -21,6 +24,38 @@ from hivesbi.transfer_ops_storage import AccountTrx
 from hivesbi.utils import ensure_timezone_aware
 
 
+def find_refund(hv, row):
+    """Return the trx_id of a refund_log row's transfer, or None when the history proves it absent.
+
+    See hivesbi.chain_history.find_in_history for when the history can prove that.
+    """
+    def account_history(name):
+        return Account(name, blockchain_instance=hv).history_reverse(only_ops=["transfer"])
+
+    return find_in_history(
+        hv, row["sender_account"], row["broadcast_at"],
+        lambda op: refunds.is_refund_op(
+            op, row, lambda value: Amount(value, blockchain_instance=hv)),
+        account_history,
+    )
+
+
+def settle_open_refunds(db2, cfg):
+    """Settle and retry the refunds of earlier runs. A failure here never blocks new transfers."""
+    hv = None
+
+    def find(row):
+        nonlocal hv
+        hv = hv or make_hive(cfg)
+        return find_refund(hv, row)
+
+    try:
+        refunds.settle_refunds(db2, find)
+    except Exception as exc:  # noqa: BLE001 - the stuck-row alert below still reports the rows
+        print(f"hsbi_transfer: refunds could not be settled: {type(exc).__name__}: {exc}")
+    refunds.alert_stuck_refunds(db2)
+
+
 def run():
     start_prep_time = time.time()
     rt = get_runtime()
@@ -33,6 +68,8 @@ def run():
     confStorage = ConfigurationDB(db2)
     confStorage: ConfigurationDB = stor["conf"]
     conf_setup = confStorage.get()
+    hbd_unit_only_from = refunds.unit_only_from(conf_setup)
+    settle_open_refunds(db2, cfg)
     if db2 is not None:
             with db2.engine.begin() as conn:
                 # get max mana_pct from accounts table
@@ -121,6 +158,7 @@ def run():
                 blockchain_instance=hv,
                 auditStorage=auditStorage,
                 rshares_per_hbd=rshares_per_hbd,
+                hbd_unit_only_from=hbd_unit_only_from,
             )
 
             op_index = trxStorage.get_all_op_index(account["name"])

@@ -3,6 +3,7 @@
 CLAUDE.md points here. This directory holds working knowledge that the code, CHANGES.md and git history do not record:
 
 - [money-safety.md](money-safety.md) is the standard for code that signs or broadcasts, moves funds or shares, or runs in `sbirunner.sh`: write-ahead rows, dry runs, crash recovery, `ALERT:` checks, rule changes gated by block, and the debugging loop.
+- [../refunds.md](../refunds.md) is the operator page for HBD transfers and refunds: what the job does with HBD, how a refund settles, and how to record a refund paid by hand.
 - [tests.md](tests.md) is the test index. It has one row per test file: what the file covers, and whether it needs MariaDB.
 - [memory/](memory/) is the project memory. It has one file per project fact: a design invariant, a measured volume, or an environment quirk. Each file states why the fact matters and how to apply it.
 

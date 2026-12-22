@@ -64,7 +64,8 @@ CREATE TABLE `configuration` (
   `last_paid_comment` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   `minimum_vote_threshold` bigint(20) NOT NULL DEFAULT '800000000',
   `last_delegation_check` datetime DEFAULT NULL,
-  `comment_footer` text NOT NULL
+  `comment_footer` text NOT NULL,
+  `hbd_unit_only_from` datetime DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8;
 
 -- --------------------------------------------------------
@@ -334,6 +335,38 @@ CREATE TABLE `member_backup` (
 CREATE TABLE `member_hist` (
   `id` int(11) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `refund_log`
+-- (hivesbi/refunds.py: one row per HBD refund attempt, written before the send)
+--
+
+CREATE TABLE `refund_log` (
+  `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT,
+  `source_account` varchar(16) NOT NULL,
+  `source_index` int(11) DEFAULT NULL,
+  `source_trx_id` varchar(64) DEFAULT NULL,
+  `attempt` tinyint(3) unsigned NOT NULL DEFAULT 1,
+  `recipient` varchar(16) NOT NULL,
+  `amount` decimal(15,3) NOT NULL,
+  `symbol` varchar(5) NOT NULL,
+  `memo` varchar(255) NOT NULL,
+  `sender_account` varchar(16) NOT NULL,
+  `status` enum('PENDING','BROADCAST','CONFIRMED','FAILED') NOT NULL,
+  `manual_due` tinyint(1) NOT NULL DEFAULT 0,
+  `trx_id` varchar(64) DEFAULT NULL,
+  `error_message` text DEFAULT NULL,
+  `broadcast_at` datetime DEFAULT NULL,
+  `created_at` datetime NOT NULL,
+  `updated_at` datetime NOT NULL,
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `uq_source_attempt` (`source_account`,`source_index`,`attempt`),
+  KEY `idx_status` (`status`),
+  KEY `idx_manual_due` (`manual_due`),
+  KEY `idx_trx_id` (`trx_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb3 COLLATE=utf8mb3_general_ci;
 
 -- --------------------------------------------------------
 

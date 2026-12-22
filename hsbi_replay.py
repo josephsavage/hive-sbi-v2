@@ -26,6 +26,7 @@ from nectar.account import Account
 
 from hivesbi.member import Member
 from hivesbi.parse_hist_op import ParseAccountHist
+from hivesbi.refunds import unit_only_from
 from hivesbi.settings import get_runtime, make_hive
 from hivesbi.storage import (
     AuditDB,
@@ -184,6 +185,7 @@ def main():
         rshares_per_hbd=rt.get("minimum_vote_threshold", 1) / 0.021
         if rt.get("minimum_vote_threshold", 0)
         else 1,
+        hbd_unit_only_from=unit_only_from(rt["conf_setup"]),
     )
 
     since_dt = datetime.now(timezone.utc) - timedelta(days=args.since_days)
