@@ -188,6 +188,13 @@ cycle goes on with the pools already in `magi_positions`, and the cursor
 stays. The job saves this alert state before it reads anything else, so a
 cycle that fails later does not repeat the alert.
 
+When only the full read fails, the job reads from the cursor in the same
+cycle, so it still finds new deposits. It prints `ALERT: Magi full pool scan
+failed` once, and then a routine line each cycle. The full scan stays due:
+each cycle tries it again, and the job prints `full pool scan recovered` when
+it works. Until then the job does not find a deposit that an earlier scan
+passed over, and it does not read a dropped contract again.
+
 When the state read of one tracked pool fails, or a pool already in
 `magi_positions` reads with no assets, the job skips that pool for the cycle
 (ruling of 2026-12-21):
@@ -365,6 +372,11 @@ settles earlier exit rows. Then, at `exit_pool` or above, it plans and sends
 the steps below. Each step writes a row to `magi_exit_log`: `SHADOW` with
 `act` off, `PENDING` and then `BROADCAST` with `act` on.
 
+The job sends at most one transaction per second, as every job does. Hive
+rejects the 6th `custom_json` of one account in a 3-second block, and an exit
+sends one per pool. After such a rejection, the job waits 6 seconds before the
+next step.
+
 ### 5.1 Step order
 
 1. **Pool removals.** For each target pool where the account holds LP, the job
@@ -378,6 +390,11 @@ the steps below. Each step writes a row to `magi_exit_log`: `SHADOW` with
      at a bad ratio.
    - Magi's dry run refuses or fails: the step is `SKIPPED` and retried next
      cycle.
+   - The available RC does not cover the step: the step is `SKIPPED` with the
+     reason `RC short` and retried next cycle. The job prints `ALERT: Magi
+     exit RC short` when a pool becomes short, not each cycle. The removals
+     that fit still go out. RC that the job cannot read never holds an exit
+     back. The check also runs with `act` off.
    - Otherwise the step goes out.
 2. **HBD and HIVE home** (`full_exit` only). The job sends these withdrawals
    only in a cycle where no pool removal goes out, so removal proceeds follow
@@ -402,6 +419,18 @@ the steps below. Each step writes a row to `magi_exit_log`: `SHADOW` with
 
 LASSECASH never leaves Magi.
 
+**RC per removal.** Magi reserves the whole `rc_limit` of a call for 5 days.
+The job sets each removal's `rc_limit` to 3 times the gas of its dry run,
+between 4,000 and 30,000, or to 10,000 when the dry run reports no gas. On
+2026-12-22 the account held LP in seven pools, each at the 4,000 minimum, so an
+exit of every pool reserves 28,000 RC. The account had 277,635 RC available.
+Nobody has measured the real cost of a removal yet.
+
+**RC on a full exit.** A removal that is short of RC does not hold the HBD and
+HIVE withdrawals back. HBD on Magi provides the RC, so the HBD withdrawal
+lowers the RC further. After an `RC short` alert, add HBD on Magi so that the
+other removals can go out.
+
 ### 5.2 Repeats and settlement
 
 - A live row (`PENDING` or `BROADCAST`) for the same step and target blocks a
@@ -425,7 +454,9 @@ LASSECASH never leaves Magi.
 ## 6. Operator commands
 
 Run these on the production host. They sign nothing, so they are safe while
-the runner loops. They run even when every switch is off.
+the runner loops. A cycle that is already running keeps the effect of
+`--disable-trading` and `--clear-stop` on the hold. A change that this cycle
+found itself can still set a new hold after `--clear-stop`. They run even when every switch is off.
 
 ```sh
 python3 /root/steembasicincome/hsbi_lassecash_arb.py --accept-baseline
@@ -626,9 +657,11 @@ Search the journal with `journalctl -u sbirunner | grep ALERT`.
 | `ALERT: Magi exit withdraw <asset>: ... needs manual withdrawal` | Arbitrage | A bridged asset passed every exit check. Repeats every 6 hours. | Withdraw the asset by hand. |
 | `ALERT: Magi exit: <asset> balance unreadable` | Arbitrage | The job could not read a bridged balance. The other steps went out. | Check the token id and the Magi nodes. |
 | `ALERT: Magi pool discovery failed` | Arbitrage | The job could not read the account's Magi transactions. It tracks only the pools already known. Prints once, when the failure starts. | Check the Magi nodes. A deposit made during the failure is found when the read recovers. |
+| `ALERT: Magi full pool scan failed` | Arbitrage | The daily read of the account's whole Magi history failed. The read from the cursor works, so new deposits are found. Prints once, when the failure starts. | Check the Magi nodes. The job prints `full pool scan recovered` when it works again. |
 | `ALERT: Magi pool <id> could not be read` | Arbitrage | The state read of one tracked pool failed, or a known pool read with no assets. Trading pauses, and that pool's removal waits. The other pools' exits go on. Prints once, when the failure starts. | Check the Magi nodes and the pool contract. The job prints `pool <id> reads again` when it recovers. |
 | `ALERT: Magi contract <id> (<role>) could not be read` | Arbitrage | The read of a watched contract failed, or Magi returned no record of it. Trading pauses. For a pool, the exits go on. For the LasseCash core, its token or the router, no exit is planned until it reads again. Prints once, when the failure starts. | Check the Magi nodes and the contract id. The job prints `contract <id> reads again` when it recovers. |
 | `ALERT: Magi deposit <trx> names no pool in its ledger` | Arbitrage | A confirmed router deposit by the account names no pool contract, so the job cannot track the LP it made. Prints once per transaction. | Find the pool by hand and add its id to `magi_safety.pools`. |
+| `ALERT: Magi exit RC short` | Arbitrage | The available RC does not cover one or more pool removals. The other steps go out. Prints when a pool becomes short, also with `act` off. | Add HBD on Magi. The job retries each cycle. |
 | `ALERT: FAILED Magi exit` | Arbitrage | A live exit step ended `FAILED`. The next cycle plans it again. | Read `magi_exit_log.error_message`. |
 | `ALERT: stuck ... Magi exit` | Arbitrage | A live exit row is unsettled 6 hours after the send. | Find the transaction on chain. |
 | `ALERT: stuck ... LASSECASH arbitrage trip` | Arbitrage | A round trip is unsettled after 6 hours. Trading is blocked. | Find the transaction on chain. |

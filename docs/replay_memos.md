@@ -58,6 +58,20 @@ prints `Failed to refund` and nothing retries it. Pay it by hand.
    ORDER BY id DESC LIMIT 20;
    ```
 
+   One transfer can have several rows. Until a later transfer writes a `trx`
+   row, the runner reads the transfer again each cycle and can insert another
+   copy. List every copy by the `index` from the search:
+
+   ```sql
+   SELECT id, memo, amount, amount_symbol, timestamp
+   FROM transaction_memo
+   WHERE `index` = <index> AND sender = '<sender>' AND `to` = 'steembasicincome'
+   ORDER BY id;
+   ```
+
+   The copies must have the same amount and timestamp. Stop if they differ.
+   Note the oldest `id`, which is the first row. You keep that row.
+
 2. **Check that nobody has settled the transfer.** Stop if you find any of
    these:
    - A refund to the sender after the transfer. Search the Hive history of
@@ -103,14 +117,25 @@ prints `Failed to refund` and nothing retries it. Pay it by hand.
      > /root/replay-backup-$(date +%Y%m%d-%H%M).sql
    ```
 
-3. **Correct the memo.** Use the `id` from the search. Write the nominee as
-   the only name.
+3. **Delete the other copies.** List the copies again first, because the
+   runner can add one until you stop it. Skip this step when the transfer has
+   one row. The number of deleted rows must be one less than the number of
+   rows in the list.
 
    ```sql
-   UPDATE transaction_memo SET memo = '@<nominee>' WHERE id = <id>;
+   DELETE FROM transaction_memo
+   WHERE `index` = <index> AND sender = '<sender>' AND `to` = 'steembasicincome'
+     AND id <> <oldest id>;
    ```
 
-4. **Run the dry run.** Set `--since-days` to the smallest number that still
+4. **Correct the memo.** Use the oldest `id`. Write the nominee as the only
+   name.
+
+   ```sql
+   UPDATE transaction_memo SET memo = '@<nominee>' WHERE id = <oldest id>;
+   ```
+
+5. **Run the dry run.** Set `--since-days` to the smallest number that still
    covers the row. The script reads rows in `id` order, so `--limit 1` takes
    the oldest row that matches.
 
@@ -120,16 +145,30 @@ prints `Failed to refund` and nothing retries it. Pay it by hand.
    ```
 
    The output must show one `[DryRun] Would reprocess` line with your `id`.
-   Stop if it shows another `id`. The dry run does not show share moves,
-   token issues or refunds. Work those out from the table above.
+   Stop if it shows another `id`: that row belongs to an older transfer of the
+   same sender. Use a smaller `--since-days` that leaves the older row out. If
+   none does, settle the older transfer first.
 
-5. **Run the replay.** Use the same command without `--dry-run`. Run it once.
+   The dry run does not show share moves, token issues or refunds. Work those
+   out from the table above.
+
+6. **Run the replay.** Use the same command without `--dry-run`. Run it once.
 
    ```bash
    python3 hsbi_replay.py --sender <sender> --since-days <days> --limit 1
    ```
 
-6. **Verify in the database, not from the script output.**
+7. **Read the summary line.** It must show `processed=1` and `failed=0`. A
+   failed row counts toward `--limit`, so the script never goes on to another
+   row.
+
+   Stop when it shows `failed=1`. The error can come after the shares moved,
+   the tokens went out or the refund went out. Do the checks in the next step
+   before you run anything again. If any of them shows a change, do not replay
+   the row. Finish the missing part by hand, or restore the backup only when
+   no token and no refund went out.
+
+8. **Verify in the database, not from the script output.**
    - `trx` holds a row with the transfer's `index`, `share_type` `Transfer`
      and a negative `shares` value.
    - For the nominee `sbi-tokens`, `token_issuance_log` holds one new
@@ -138,22 +177,24 @@ prints `Failed to refund` and nothing retries it. Pay it by hand.
    - For a refund, the Hive history of the `refund_issuance` account shows it.
      If the refund failed, pay it by hand.
 
-7. **Delete the replayed row after you verify it.** The script leaves the row,
-   and a later run that covers it moves the shares, issues the tokens or sends
-   the refund again.
+9. **Delete every row of the transfer after you verify the result.** The
+   script leaves the row, and a later run that covers it moves the shares,
+   issues the tokens or sends the refund again. The replay can also write a
+   second row with the same `index`.
 
    ```sql
-   DELETE FROM transaction_memo WHERE id = <id>;
+   DELETE FROM transaction_memo
+   WHERE `index` = <index> AND sender = '<sender>' AND `to` = 'steembasicincome';
    ```
 
-   When the replay wrote a second row for the same transfer, decide whether to
-   correct that row or delete it.
+   When nothing moved because the memo still names no member, do not delete
+   yet. Go back to step 3.
 
-8. **Start the runner.**
+10. **Start the runner.**
 
-   ```bash
-   systemctl start sbirunner
-   ```
+    ```bash
+    systemctl start sbirunner
+    ```
 
 ## Options
 
@@ -162,7 +203,7 @@ prints `Failed to refund` and nothing retries it. Pay it by hand.
 | `--since-days N` | 10 | Only rows from the last N days |
 | `--sender NAME` | All senders | Only rows from this sender. Always set it. |
 | `--to NAME` | `steembasicincome` | Only rows to this account. Keep the default. |
-| `--limit N` | No limit | Stop after N rows. Always set it to 1. |
+| `--limit N` | No limit | Stop after N rows. A row that fails counts. Always set it to 1. |
 | `--dry-run` | Off | List the rows and change nothing |
 | `--trx-id ID` | None | **Does not work.** The table stores no transaction id, so the option matches no row. |
 

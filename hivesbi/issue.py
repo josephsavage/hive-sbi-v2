@@ -1,6 +1,5 @@
 """Hive Engine token issuance helpers for HSBIDAO."""
 
-import time
 from typing import Optional
 
 # Only the exception class: no HTTP client lives here (see THE REMIT in
@@ -13,84 +12,13 @@ from nectarengine import exceptions as engine_errors
 from nectarengine import rpc as engine_rpc
 from nectarengine.wallet import Wallet as EngineWallet
 
-from hivesbi.issuance_log import BLOCK_LIMIT_MARKER, NEVER_BROADCAST_PREFIX
+from hivesbi.issuance_log import NEVER_BROADCAST_PREFIX
 from hivesbi.settings import Config, get_config, make_hive
 from hivesbi.storage import KeysDB
 
 DEFAULT_ISSUER_ACCOUNT = "hivesbi"
 DEFAULT_TOKEN_SYMBOL = "HSBIDAO"
 DEFAULT_KEY_TYPE = "active"
-
-# Hive rejects the 6th custom_json an account broadcasts inside one 3-second
-# block ("Account hivesbi already submitted 5 custom json operation(s) this
-# block"). Every Hive Engine issue/transfer is one custom_json from the same
-# issuer account, so the budget is per account per block — it cannot be
-# respected by any single loop. hsbi_token_snapshot alone drives three
-# independent broadcast loops (pik, Pending Balance Conversion, Management) and
-# hivesbi/parse_hist_op adds Unit Conversion, so the pacing lives here, at the
-# one place every broadcast passes through.
-#
-# One second between broadcast starts puts at most 3 ops in a block, leaving
-# headroom for whatever another process broadcasts from the same account.
-#
-# This is deliberately slower than the limit strictly requires, and the cost is
-# real: the scheme it replaced slept 3s every 5 issuances (0.6 s/issuance), so at
-# the measured peak (~766 issuances per 144-minute cycle) hsbi_token_snapshot now
-# spends ~12.8 min per cycle pacing instead of ~7.7 min, and sbirunner.sh is
-# sequential — every downstream job, hsbi_upvote_post_comment included, starts
-# that much later. 0.75 would still keep 4 ops/block. The extra margin is kept
-# because the ceiling is shared with processes this one cannot see, and losing a
-# broadcast to the block limit costs a stuck PENDING row and a skipped member.
-#
-# The interval is measured at the custom_json call itself, not at the start of
-# TokenIssuer.issue. nectarengine's Wallet.issue and Wallet.transfer first query
-# the Hive Engine API and the recipient's Hive account. Before 2026-12, the
-# throttle ran ahead of those lookups, so a slow lookup followed by fast lookups
-# put several broadcasts inside one block, although the average stayed at one
-# per second.
-BROADCAST_MIN_INTERVAL = 1.0
-
-# The 5-op limit counts this account's ops in the node's pending pool that no
-# block has included yet. A rejection therefore means 5 ops are still waiting,
-# and every broadcast fails the same way until a block includes them. One second
-# later is usually the same block. A missed block (6 s) also produces this
-# state at one op per second. So after a rejection the account waits two block
-# intervals before the next broadcast, and the members after it are paid this
-# cycle instead of failing one by one.
-BLOCK_LIMIT_HOLD_OFF = 6.0
-
-# Keyed by account name, measured from the START of the previous broadcast so
-# the network round trip counts toward the interval instead of being added on
-# top of it.
-_last_broadcast_started: dict[str, float] = {}
-
-# Keyed by account name: the monotonic time before which no broadcast starts,
-# set by hold_off_after_block_limit.
-_hold_off_until: dict[str, float] = {}
-
-
-def throttle_broadcast(account_name: str) -> None:
-    """Block until `account_name` may safely broadcast another custom_json."""
-    previous = _last_broadcast_started.get(account_name)
-    ready_times = [
-        t
-        for t in (
-            None if previous is None else previous + BROADCAST_MIN_INTERVAL,
-            _hold_off_until.get(account_name),
-        )
-        if t is not None
-    ]
-    if ready_times:
-        wait = max(ready_times) - time.monotonic()
-        if wait > 0:
-            time.sleep(wait)
-    _last_broadcast_started[account_name] = time.monotonic()
-
-
-def hold_off_after_block_limit(account_name: str) -> None:
-    """Delay the next broadcast of `account_name` by BLOCK_LIMIT_HOLD_OFF."""
-    _hold_off_until[account_name] = time.monotonic() + BLOCK_LIMIT_HOLD_OFF
-
 
 # Lookup errors that a retry in the next cycle can clear. The classes come from
 # the pinned hive-nectar 0.2.12 and nectarengine 0.2.2. Only these errors get
@@ -234,24 +162,23 @@ class TokenIssuer:
         self.hive_account = Account(self.account_name, blockchain_instance=self.hive)
 
     def _install_broadcast_gate(self) -> None:
-        """Pace every custom_json this issuer's Hive instance broadcasts.
+        """Record when this issuer's Hive instance reaches custom_json.
 
         EngineWallet calls `blockchain_instance.custom_json` after its lookups,
-        so a gate on this instance runs at the real broadcast point of both
-        `issue` and an engine `transfer`. make_hive returns a new instance per
-        TokenIssuer, so the gate affects no other Hive client in the process.
+        so a gate on this instance marks the point after which an operation can
+        be on chain, for both `issue` and an engine `transfer`. make_hive returns
+        a new instance per TokenIssuer, so the gate affects no other Hive client
+        in the process.
+
+        The gate does not pace. make_hive already paces every broadcast at
+        finalizeOp, which custom_json calls (hivesbi.pacing). A second throttle
+        here would make each issuance wait twice.
         """
         raw_custom_json = self.hive.custom_json
 
         def gated_custom_json(*args, **kwargs):
             self._custom_json_called = True
-            throttle_broadcast(self.account_name)
-            try:
-                return raw_custom_json(*args, **kwargs)
-            except Exception as e:
-                if BLOCK_LIMIT_MARKER in str(e):
-                    hold_off_after_block_limit(self.account_name)
-                raise
+            return raw_custom_json(*args, **kwargs)
 
         setattr(gated_custom_json, _BROADCAST_GATE_MARK, True)
         self.hive.custom_json = gated_custom_json
@@ -334,8 +261,6 @@ class TokenIssuer:
         )
 
         if use_engine:
-            # Base-chain HIVE/HBD transfers are not custom_json and carry no
-            # per-block limit. The gate on custom_json paces only this path.
             return self._engine_call(
                 self.engine_wallet.transfer, recipient, amount, symbol, memo=memo
             )
@@ -355,8 +280,8 @@ def get_default_token_issuer() -> "TokenIssuer":
     Cached because hivesbi/parse_hist_op calls this once per Unit Conversion,
     and rebuilding the issuer each time re-reads the active key, reconnects Hive
     and refetches the account. Note this is not what makes broadcast pacing work:
-    `_last_broadcast_started` is module state keyed by account name, so throttling
-    survives a rebuilt issuer either way.
+    hivesbi.pacing keeps its state per account name, so throttling survives a
+    rebuilt issuer either way.
     """
 
     global _default_issuer

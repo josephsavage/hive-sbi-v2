@@ -91,10 +91,12 @@ from hivesbi.lassecash import (
     DEFAULT_CONTRACT_ID,
     DEFAULT_VOTER,
     NET_ID,
+    size_rc_limit,
 )
 from hivesbi.lassecash_arb import (
     ALTERA_POOL_ID,
     ROUTER_ID,
+    SWAP_RC_LIMIT,
     TOKEN_ID,
     build_call_json,
     hbd_to_milli,
@@ -180,7 +182,14 @@ FAILED = "FAILED"
 STEP_REMOVE = "remove_liquidity"
 STEP_WITHDRAW = "withdraw"
 WITHDRAW_JSON_ID = "vsc.withdraw"
+# rc_limit of a pool removal whose dry run reports no gas. Otherwise the dry
+# run's gas sets it (size_rc_limit), but never below REMOVE_RC_FLOOR. The seven
+# dry runs of 2026-12-22 sized at 1,500 to 1,776. Nobody has measured what a
+# removal costs when it settles, so the floor is the measured one of a swap on
+# the same pools: a limit that is too low fails the exit.
 REMOVE_RC_LIMIT = 10_000
+REMOVE_RC_FLOOR = SWAP_RC_LIMIT
+RC_SHORT = "RC short"
 SHADOW_REPEAT_AFTER = timedelta(hours=6)
 STUCK_EXIT_AGE = timedelta(hours=6)
 NO_VERDICT = "no Magi verdict"
@@ -1182,6 +1191,10 @@ def discover_pools(magi, settings, scan, now):
     scan hides only pools that are new. A router deposit that names no pool
     alerts once per transaction.
 
+    When only the full scan fails, the read from the cursor still finds new
+    deposits in the same cycle. The full scan stays due, so every cycle tries
+    it again, and scan["full_failing"] keeps its ALERT: to one line.
+
     A full scan clears scan["not_pools"], so the check reads each dropped
     contract again (ruling of 2026-12-22).
     """
@@ -1189,8 +1202,15 @@ def discover_pools(magi, settings, scan, now):
     block = int(scan.get("block") or 0)
     full_at = scan.get("full_at")
     full = not full_at or now - datetime.fromisoformat(full_at) >= FULL_RESCAN_EVERY
+    full_error = None
     try:
-        records = magi.account_transactions(settings.account, 0 if full else block)
+        try:
+            records = magi.account_transactions(settings.account, 0 if full else block)
+        except MagiError as exc:
+            if not full or block <= 0:
+                raise
+            full, full_error = False, exc
+            records = magi.account_transactions(settings.account, block)
     except MagiError as exc:
         if not scan.get("failing"):
             print(f"ALERT: Magi pool discovery failed; tracking only the pools already known "
@@ -1200,6 +1220,11 @@ def discover_pools(magi, settings, scan, now):
         return {}, {**scan, "failing": True}
     if scan.get("failing"):
         print(f"{LOG}: pool discovery recovered")
+    if full_error and not scan.get("full_failing"):
+        print(f"ALERT: Magi full pool scan failed; deposits after block {block} are still "
+              f"found: {full_error}")
+    elif full_error:
+        print(f"{LOG}: full pool scan still failing: {full_error}")
     alerted = set(scan.get("unnamed") or [])
     for trx_id in unnamed_deposits(records, settings):
         if trx_id not in alerted:
@@ -1211,6 +1236,10 @@ def discover_pools(magi, settings, scan, now):
     if full:
         state["full_at"] = now.isoformat(timespec="seconds")
         state["not_pools"] = []
+        if state.pop("full_failing", False):
+            print(f"{LOG}: full pool scan recovered")
+    elif full_error:
+        state["full_failing"] = True
     return deposit_pools(records, settings), state
 
 
@@ -1388,12 +1417,12 @@ class ExitStep:
     body: dict = None
 
 
-def remove_liquidity_call(pool_id, lp, account):
+def remove_liquidity_call(pool_id, lp, account, rc_limit=REMOVE_RC_LIMIT):
     return {
         "contract_id": pool_id,
         "action": "remove_liquidity",
         "payload": json.dumps({"lp_amount": str(lp), "recipient": qualify(account)}),
-        "rc_limit": REMOVE_RC_LIMIT,
+        "rc_limit": rc_limit,
         "intents": [],
     }
 
@@ -1435,13 +1464,17 @@ def exit_pools(decision, positions, settings):
     return targets - settings.never_exit
 
 
-def refused_removals(magi, settings, decision):
-    """{pool_id: reason} for each pool removal that Magi's dry run refuses this cycle.
+def dry_run_removals(magi, settings, decision):
+    """Dry-run each pool removal. Returns ({pool_id: refusal reason}, {pool_id: rc_limit}).
 
     A dry run that raises MagiError counts as refused: the removal is
     skipped this cycle, and the withdrawals still go out.
+
+    Magi reserves the whole rc_limit for five days, so each removal asks for
+    the gas its dry run used plus the headroom of size_rc_limit, and at least
+    REMOVE_RC_FLOOR. A dry run that reports no gas keeps REMOVE_RC_LIMIT.
     """
-    refused = {}
+    refused, rc_limits = {}, {}
     positions = getattr(decision, "positions", None) or {}
     for pool_id in sorted(exit_pools(decision, positions, settings)):
         pos = positions.get(pool_id)
@@ -1455,11 +1488,44 @@ def refused_removals(magi, settings, decision):
             continue
         if not rows or not rows[-1]["success"]:
             refused[pool_id] = f"dry run refused: {(rows[-1]['err_msg'] if rows else 'no answer')}"
-    return refused
+        elif rows[-1]["gas_used"]:
+            rc_limits[pool_id] = max(REMOVE_RC_FLOOR, size_rc_limit(rows[-1]["gas_used"]))
+    return refused, rc_limits
+
+
+def rc_short_removals(magi, settings, steps, in_flight):
+    """{pool_id: reason} for each planned removal that the account's available RC does not cover.
+
+    Magi refuses a call whose rc_limit is over the available RC. The removals
+    reserve RC in plan order, and one that does not fit leaves the RC to the
+    next. in_flight removals are already sent, so they reserve nothing here.
+    Available RC that cannot be read never holds an exit back.
+    """
+    removals = [s for s in steps if s.kind == STEP_REMOVE and s.status != SKIPPED
+                and (s.kind, s.target) not in in_flight]
+    if not removals:
+        return {}
+    try:
+        available = magi.available_rc(settings.account)
+    except MagiError as exc:
+        print(f"{LOG}: available RC unreadable, exits go on: {exc}")
+        return {}
+    if available is None:
+        print(f"{LOG}: available RC unknown, exits go on")
+        return {}
+    short, left = {}, available
+    for step in removals:
+        need = step.body["rc_limit"]
+        if need <= left:
+            left -= need
+        else:
+            short[step.target] = (f"{RC_SHORT}: {left} of {available} RC left, need {need}; "
+                                  f"retrying next cycle")
+    return short
 
 
 def plan_exits(decision, positions, previous, balances, bridged, settings, live_status,
-               refused=None):
+               refused=None, rc_limits=None):
     """The exit steps for this cycle's decision. Pure: reads nothing, signs nothing.
 
     positions: {pool_id: read_pool()} for every tracked pool; previous: the
@@ -1468,12 +1534,14 @@ def plan_exits(decision, positions, previous, balances, bridged, settings, live_
     balances: {"hbd", "hive"} in milli; bridged:
     [(asset, balance, value_milli or None, address, fee_milli or None)].
     live_status is SHADOW with act off, PENDING with it on. refused:
-    {pool_id: reason} for removals whose dry run Magi refused this cycle.
+    {pool_id: reason} for removals that cannot go out this cycle, because
+    Magi's dry run refused them or RC is short. rc_limits: {pool_id: rc_limit}
+    from the dry runs.
 
     Pools come out first. HBD and HIVE go home only in a cycle with no pool
     removal that goes out, so a removal's proceeds go with them next cycle. A
-    removal skipped this cycle (its dry run refused, or the price guard) pays
-    out nothing, so it does not hold the withdrawals back.
+    removal skipped this cycle (its dry run refused, RC short, or the price
+    guard) pays out nothing, so it does not hold the withdrawals back.
     """
     steps = []
     refused = refused or {}
@@ -1498,8 +1566,9 @@ def plan_exits(decision, positions, previous, balances, bridged, settings, live_
             continue
         steps.append(ExitStep(STEP_REMOVE, pool_id, str(pos["lp"]), live_status,
                               LEVEL_NAMES[decision.level], op_id=CUSTOM_JSON_ID,
-                              body=build_call_json(remove_liquidity_call(pool_id, pos["lp"],
-                                                                         settings.account))))
+                              body=build_call_json(remove_liquidity_call(
+                                  pool_id, pos["lp"], settings.account,
+                                  (rc_limits or {}).get(pool_id, REMOVE_RC_LIMIT)))))
     if decision.level < FULL_EXIT:
         return steps
     if any(s.kind == STEP_REMOVE and s.status != SKIPPED for s in steps):
@@ -1576,9 +1645,15 @@ def accept_all(conn, now):
     ).rowcount
 
 
-def load_hold(conn):
+def load_hold(conn, lock=False):
+    """The held level, or None. lock=True reads the newest row and locks it.
+
+    Take the lock before a save_hold in the same transaction. Without it, the
+    runner and an operator command can each write over the other's hold.
+    """
     row = conn.exec_driver_sql(
-        "SELECT accepted_value FROM magi_watch WHERE item = %s", (HOLD_ITEM,)).fetchone()
+        "SELECT accepted_value FROM magi_watch WHERE item = %s" + (" FOR UPDATE" if lock else ""),
+        (HOLD_ITEM,)).fetchone()
     return json.loads(row[0]) if row and row[0] else None
 
 
@@ -1623,18 +1698,16 @@ def clear_hold(conn):
 
 
 def expire_hold(conn, now):
-    """Delete the hold when hold_expired() is true for it. Returns True when it deleted one.
+    """Delete the hold when hold_expired() is true for it. Returns the deleted hold, or None.
 
-    The hold is read again under a row lock in the same transaction, so a
-    hold that an operator made manual since the cycle began stays.
+    The hold is read under a row lock, so a hold that an operator made manual
+    during the cycle stays.
     """
-    row = conn.exec_driver_sql(
-        "SELECT accepted_value FROM magi_watch WHERE item = %s FOR UPDATE", (HOLD_ITEM,)).fetchone()
-    held = json.loads(row[0]) if row and row[0] else None
+    held = load_hold(conn, lock=True)
     if not hold_expired(held, now):
-        return False
+        return None
     conn.exec_driver_sql("DELETE FROM magi_watch WHERE item = %s", (HOLD_ITEM,))
-    return True
+    return held
 
 
 def disable_trading(conn, now):
@@ -1642,7 +1715,7 @@ def disable_trading(conn, now):
 
     Only --clear-stop lifts the result. Returns the hold as saved.
     """
-    held = load_hold(conn)
+    held = load_hold(conn, lock=True)
     decision = most_serious([Finding(STOP, "operator", "trading disabled (--disable-trading)")],
                             held)
     save_hold(conn, decision, now)
@@ -1752,6 +1825,27 @@ def recent_exit_targets(conn, now):
     return in_flight, recently_logged
 
 
+def last_exit_reason(conn, kind, target):
+    """The reason of the newest exit row for this step and target, or None."""
+    row = conn.exec_driver_sql(
+        "SELECT reason FROM magi_exit_log WHERE step = %s AND target = %s "
+        "ORDER BY id DESC LIMIT 1", (kind, target)).fetchone()
+    return row[0] if row else None
+
+
+def alert_rc_short(conn, short):
+    """ALERT: when a removal becomes short of RC, not each cycle while it stays so (money-safety.md section 4).
+
+    The last exit row of each pool holds the alerted state, so call this
+    before this cycle's rows go in.
+    """
+    new = [pool_id for pool_id in sorted(short)
+           if not (last_exit_reason(conn, STEP_REMOVE, pool_id) or "").startswith(RC_SHORT)]
+    if new:
+        print(f"ALERT: Magi exit RC short for {len(short)} pool removal(s), add HBD on Magi: "
+              + "; ".join(f"{pool_id}: {short[pool_id]}" for pool_id in new))
+
+
 _EXIT_COLUMNS = ("id", "status", "step", "target", "op_id", "body_json", "trx_id", "created_at",
                  "updated_at")
 
@@ -1779,7 +1873,9 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
     Reads every watched value, compares it with the accepted baseline, reviews
     any new node release, and records what it saw. A decision of stop or above
     is held in magi_watch until an operator clears it, or, for a hold that
-    comes only from contract upgrades, until its resume time passes.
+    comes only from contract upgrades, until its resume time passes. The hold
+    is read only in the last transaction, under a lock: an operator command
+    that ran while this cycle read Magi keeps its effect.
 
     A contract upgrade becomes the accepted baseline at once: its hold carries
     the resume time, and a later upgrade is a new finding that can only move
@@ -1805,7 +1901,6 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
     """
     with db2.engine.begin() as conn:
         watch = load_watch(conn)
-        hold = load_hold(conn)
         previous = load_positions(conn, settings.account)
         scan = load_scan(conn)
 
@@ -1859,12 +1954,6 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
     balances = magi.account_balances(settings.account)
 
     first_run = not any(not item.startswith(STATE_PREFIX) for item in watch)
-    expired = hold_expired(hold, now)
-    if expired:
-        print(f"{LOG}: the contract-upgrade hold ended at {hold['resume_at']}; "
-              f"it was {LEVEL_NAMES[int(hold.get('level', NONE))]}")
-        hold = None
-
     accept_now = []
     if first_run:
         findings.append(Finding(PAUSE, "baseline recorded", "first run of the safety check; "
@@ -1901,10 +1990,6 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
                 accept_now.append((item, seen))
         findings += queued_before_lp(settings, new_lp, observed, watch, now)
 
-    decision = most_serious(findings, hold)
-    if hold:
-        only_adds(int(hold.get("level", NONE)), decision.level)
-
     with db2.engine.begin() as conn:
         for item, value in observed.items():
             save_seen(conn, item, value, now, accept=first_run)
@@ -1913,11 +1998,16 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
         for pool_id, pos in positions.items():
             save_position(conn, settings.account, pos, now, **registry[pool_id])
         save_scan(conn, scan, now)
-        if expired and not expire_hold(conn, now):
-            # An operator made the hold manual after this cycle read it.
-            decision = most_serious(findings, load_hold(conn))
+        ended = expire_hold(conn, now)
+        hold = load_hold(conn, lock=True)
+        decision = most_serious(findings, hold)
+        if hold:
+            only_adds(int(hold.get("level", NONE)), decision.level)
         if decision.level >= STOP:
             save_hold(conn, decision, now)
+    if ended:
+        print(f"{LOG}: the contract-upgrade hold ended at {ended['resume_at']}; "
+              f"it was {LEVEL_NAMES[int(ended.get('level', NONE))]}")
 
     decision.positions = positions
     decision.previous_positions = previous
@@ -1981,11 +2071,20 @@ def run_exits(db2, magi, settings, decision, broadcast_op, now):
 
     bridged = bridged_balances(magi, settings) if decision.level >= FULL_EXIT else []
     live = PENDING if settings.act else SHADOW
-    refused = refused_removals(magi, settings, decision)
-    steps = plan_exits(decision, decision.positions, decision.previous_positions,
-                       decision.balances, bridged, settings, live, refused)
+    refused, rc_limits = dry_run_removals(magi, settings, decision)
+
+    def plan(held_back):
+        return plan_exits(decision, decision.positions, decision.previous_positions,
+                          decision.balances, bridged, settings, live, held_back, rc_limits)
+
+    steps = plan(refused)
     with db2.engine.begin() as conn:
         in_flight, recently_logged = recent_exit_targets(conn, now)
+    short = rc_short_removals(magi, settings, steps, in_flight)
+    if short:
+        steps = plan({**refused, **short})
+        with db2.engine.begin() as conn:
+            alert_rc_short(conn, short)
     for step in steps:
         key = (step.kind, step.target)
         if key in in_flight:
@@ -2106,7 +2205,7 @@ def guarded_check(db2, magi, settings, risk, now, get=http_get, risk_check=None)
     held = None
     try:
         with db2.engine.begin() as conn:
-            held = load_hold(conn)
+            held = load_hold(conn, lock=True)
             decision = most_serious(findings, held)
             if level_if_error >= STOP:
                 save_hold(conn, decision, now)

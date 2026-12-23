@@ -32,6 +32,10 @@ spec brings the existing jobs into line with this file.
   `claim_reward_balance` need no row. A vote moves no money, and a repeat claim
   moves nothing extra. See
   [money-safety-alignment-rulings](memory/money-safety-alignment-rulings.md).
+- **One broadcast per second per account.** Build every Hive client with
+  `make_hive`, which paces every transaction (`hivesbi/pacing.py`, ruling of
+  2026-12-22). Do not add a second throttle in a job. See
+  [broadcast-pacing-all-transactions](memory/broadcast-pacing-all-transactions.md).
 - **One row per broadcast attempt.** Each attempt to broadcast a transaction
   inserts a new row. A retry never reuses an earlier row. No new attempt
   starts while a PENDING row for the same intent exists. Store the txid on the

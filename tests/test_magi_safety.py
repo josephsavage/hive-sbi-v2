@@ -33,6 +33,7 @@ from unittest.mock import Mock, patch
 
 import hsbi_lassecash_arb as job
 from hivesbi import magi_safety as ms
+from hivesbi import pacing
 from hivesbi.magi import MagiError
 
 NOW = datetime(2026, 12, 16, 22, 0, 0)
@@ -86,6 +87,9 @@ class FakeMagi:
         self.verdicts = {}
         self.txs = []
         self.tx_error = None
+        self.full_scan_error = None
+        self.rc = 1_000_000
+        self.gas = 1
         self.scans = []
         self.state_errors = {}
         self.contract_errors = {}
@@ -118,15 +122,21 @@ class FakeMagi:
 
     def account_transactions(self, account, from_block):
         self.scans.append(from_block)
-        if self.tx_error:
-            raise MagiError(self.tx_error)
+        if self.tx_error or (self.full_scan_error and from_block == 0):
+            raise MagiError(self.tx_error or self.full_scan_error)
         return [t for t in self.txs if t["height"] >= from_block]
 
     def simulate_calls(self, caller, calls):
         self.dry_runs.append(calls)
         if self.refuse_dry_run:
             return [{"success": False, "err_msg": self.refuse_dry_run, "gas_used": 1, "ret": None}]
-        return [{"success": True, "err_msg": "", "gas_used": 1, "ret": "ok"} for _ in calls]
+        return [{"success": True, "err_msg": "", "gas_used": self.gas, "ret": "ok"}
+                for _ in calls]
+
+    def available_rc(self, account):
+        if isinstance(self.rc, Exception):
+            raise self.rc
+        return self.rc
 
     def transaction_verdict(self, trx_id):
         return self.verdicts.get(trx_id, (None, None))
@@ -162,7 +172,7 @@ class Store:
     def accept_item(self, conn, item, value, now):
         self.watch[item]["accepted"] = value
 
-    def load_hold(self, conn):
+    def load_hold(self, conn, lock=False):
         row = self.watch.get(ms.HOLD_ITEM)
         return json.loads(row["accepted"]) if row else None
 
@@ -216,11 +226,16 @@ class Store:
                 logged.add(key)
         return in_flight, logged
 
+    def last_exit_reason(self, conn, kind, target):
+        rows = [r for r in self.exits.values() if (r["step"], r["target"]) == (kind, target)]
+        return rows[-1]["reason"] if rows else None
+
     def expire_hold(self, conn, now):
-        if not ms.hold_expired(self.load_hold(conn), now):
-            return False
+        held = self.load_hold(conn)
+        if not ms.hold_expired(held, now):
+            return None
         del self.watch[ms.HOLD_ITEM]
-        return True
+        return held
 
     def exit_rows_with_status(self, conn, statuses):
         return [dict(r) for r in self.exits.values() if r["status"] in statuses]
@@ -230,7 +245,8 @@ class Store:
         names = ("load_watch", "save_seen", "accept_item", "load_hold", "save_hold",
                  "load_positions", "save_position", "load_review", "save_review",
                  "insert_exit_row", "update_exit_row", "recent_exit_targets",
-                 "exit_rows_with_status", "expire_hold", "load_scan", "save_scan")
+                 "exit_rows_with_status", "expire_hold", "load_scan", "save_scan",
+                 "last_exit_reason")
         with contextlib.ExitStack() as stack:
             for name in names:
                 stack.enter_context(patch.object(ms, name, getattr(self, name)))
@@ -1235,6 +1251,78 @@ class PoolHierarchyTests(unittest.TestCase):
     def clear_hold(self):
         del self.store.watch[ms.HOLD_ITEM]
 
+    # --- third review of PR #146: F1 and F3 -------------------------------------------
+    def during_the_reads(self, command):
+        """Run an operator command while the cycle reads Magi."""
+        read = self.magi.account_balances
+
+        def reads(account):
+            command()
+            return read(account)
+
+        return patch.object(self.magi, "account_balances", reads)
+
+    def test_disable_trading_during_the_reads_keeps_the_hold_manual(self):
+        self.baseline()
+        self.magi.contracts[CORE]["code"] = "v2"
+        self.assertTrue(self.run_check().auto_resume)
+        with self.during_the_reads(lambda: ms.disable_trading(None, NOW)):
+            d = self.run_check(now=NOW + timedelta(hours=1))
+        self.assertEqual((d.level, d.manual), (ms.STOP, True))
+        self.assertTrue(self.store.load_hold(None)["manual"])
+        # The upgrade hold's resume time passes, and trading still stays off.
+        self.assertEqual(self.run_check(now=NOW + timedelta(days=5)).level, ms.STOP)
+
+    def test_disable_trading_during_the_reads_stops_a_cycle_with_no_hold(self):
+        self.baseline()
+        with self.during_the_reads(lambda: ms.disable_trading(None, NOW)):
+            d = self.run_check()
+        self.assertFalse(d.trading_allowed)
+        self.assertEqual((d.level, d.manual), (ms.STOP, True))
+
+    def test_a_hold_cleared_during_the_reads_stays_cleared(self):
+        self.baseline()
+        self.magi.contracts[CORE]["code"] = "v2"
+        self.assertEqual(self.run_check().level, ms.STOP)
+        with self.during_the_reads(self.clear_hold):
+            d = self.run_check()
+        self.assertTrue(d.trading_allowed)
+        self.assertNotIn(ms.HOLD_ITEM, self.store.watch)
+
+    def test_a_failing_full_scan_still_finds_new_deposits(self):
+        # Only the read of the whole history fails. The read from the cursor
+        # finds the new pool, and the full scan stays due until it works.
+        pool3 = "vsc1Pool3"
+        self.add_pool(pool3)
+        self.baseline()
+        full_at = self.store.scan["full_at"]
+        self.magi.txs.append(deposit_tx("t3", 120, pool3))
+        self.magi.full_scan_error = "read timed out"
+        self.magi.scans.clear()
+        for hours in (25, 26):
+            self.run_check(now=NOW + timedelta(hours=hours))
+        self.assertEqual(self.store.registry[pool3]["first_tx"], "t3")
+        self.assertEqual(self.magi.scans, [0, 100, 0, 120])
+        self.assertEqual(self.store.scan["full_at"], full_at)
+        self.assertFalse(self.store.scan["failing"])
+        self.assertEqual(self.out.getvalue().count("ALERT:"), 1)
+        self.assertIn("ALERT: Magi full pool scan failed", self.out.getvalue())
+        self.magi.full_scan_error = None
+        self.run_check(now=NOW + timedelta(hours=27))
+        self.assertIn("full pool scan recovered", self.out.getvalue())
+        self.assertEqual(self.store.scan["full_at"],
+                         (NOW + timedelta(hours=27)).isoformat(timespec="seconds"))
+        self.assertNotIn("full_failing", self.store.scan)
+
+    def test_a_full_scan_and_a_cursor_read_that_both_fail_alert_once(self):
+        self.baseline()
+        self.magi.tx_error = "indexer down"
+        for hours in (25, 26):
+            self.run_check(now=NOW + timedelta(hours=hours))
+        self.assertEqual(self.out.getvalue().count("ALERT:"), 1)
+        self.assertIn("ALERT: Magi pool discovery failed", self.out.getvalue())
+        self.assertEqual(self.store.scan["block"], 100)
+
     def test_a_new_deposit_pool_with_a_queued_update_is_exited(self):
         self.magi.txs = []
         self.baseline()
@@ -1523,6 +1611,102 @@ class RunExitTests(unittest.TestCase):
         self.assertEqual((row["status"], row["trx_id"]), (ms.BROADCAST, "t1"))
         self.run_exits(decision(ms.EXIT_POOL), act=True)
         self.assertEqual(len(self.sent), 1)  # no second send while the first is unsettled
+
+    def test_a_seven_pool_exit_stays_under_the_block_limit(self):
+        # Hive rejects the 6th custom_json of one account in a 3-second block.
+        # The client from make_hive sends one per second, so all seven go out.
+        clock = [1000.0]
+        blocks = []
+
+        class Chain:
+            def finalizeOp(self, ops, account, permission):
+                block = int(clock[0] // 3)
+                if blocks.count(block) >= 5:
+                    raise RuntimeError("HIVE_CUSTOM_OP_BLOCK_LIMIT")
+                blocks.append(block)
+                return {"trx_id": f"t{len(blocks)}"}
+
+        hive = pacing.pace_broadcasts(Chain())
+        pools = {f"vsc1Pool{n}": {**position(), "pool_id": f"vsc1Pool{n}"} for n in range(7)}
+        d = decision(ms.EXIT_ALL_POOLS)
+        d.positions, d.previous_positions, d.balances = pools, dict(pools), {}
+        for state in (pacing._last_broadcast_started, pacing._hold_off_until):
+            stack = patch.dict(state, clear=True)
+            stack.start()
+            self.addCleanup(stack.stop)
+        with self.store.patched(), \
+                patch.object(pacing.time, "monotonic", lambda: clock[0]), \
+                patch.object(pacing.time, "sleep",
+                             lambda s: clock.__setitem__(0, clock[0] + s)):
+            ms.run_exits(FakeDB(), self.magi, safety(act=True), d,
+                         lambda op_id, body: hive.finalizeOp([body], ACCOUNT, "active"), NOW)
+        self.assertEqual([r["status"] for r in self.store.exits.values()], [ms.BROADCAST] * 7)
+        self.assertEqual(clock[0], 1006.0)
+
+    def exit_pools(self, count=3, level=ms.EXIT_ALL_POOLS, balances=None, now=NOW, act=True):
+        """Run one exit cycle over `count` pools. Returns stdout."""
+        pools = {f"vsc1Pool{n}": {**position(), "pool_id": f"vsc1Pool{n}"} for n in range(count)}
+        d = decision(level)
+        d.positions, d.previous_positions, d.balances = pools, dict(pools), balances or {}
+        out = io.StringIO()
+        with self.store.patched(), contextlib.redirect_stdout(out):
+            ms.run_exits(FakeDB(), self.magi, safety(act=act), d, self.broadcast, now)
+        return out.getvalue()
+
+    def test_a_removal_reserves_the_rc_its_dry_run_needs(self):
+        for gas, rc_limit in ((1, ms.REMOVE_RC_FLOOR), (200_000_000, 6_000), (500_000_000, 15_000),
+                              (0, ms.REMOVE_RC_LIMIT)):
+            with self.subTest(gas=gas):
+                self.setUp()
+                self.magi.gas = gas
+                self.run_exits(decision(ms.EXIT_POOL), act=True)
+                self.assertEqual(self.sent[0][1]["rc_limit"], rc_limit)
+
+    def test_removals_that_the_rc_does_not_cover_wait_and_alert_once(self):
+        self.magi.gas = 200_000_000     # rc_limit 6,000 each
+        self.magi.rc = 14_000
+        out = self.exit_pools()
+        self.assertEqual([r["status"] for r in self.store.exits.values()],
+                         [ms.BROADCAST, ms.BROADCAST, ms.SKIPPED])
+        self.assertIn("RC short: 2000 of 14000 RC left, need 6000", self.store.exits[3]["reason"])
+        self.assertEqual(out.count("ALERT: Magi exit RC short"), 1)
+        self.assertIn("vsc1Pool2", out)
+        # Still short: a routine line only. The removals already sent take no RC again.
+        self.magi.rc = 2_000
+        self.assertNotIn("ALERT", self.exit_pools(now=NOW + timedelta(hours=1)))
+        # The operator adds HBD: the last removal goes out.
+        self.magi.rc = 6_000
+        self.exit_pools(now=NOW + timedelta(hours=2))
+        self.assertEqual(len(self.sent), 3)
+        self.assertEqual(list(self.store.exits.values())[-1]["status"], ms.BROADCAST)
+
+    def test_a_larger_rc_need_does_not_block_a_smaller_one(self):
+        gas = {"vsc1Pool0": 500_000_000, "vsc1Pool1": 100_000_000}
+        self.magi.simulate_calls = lambda caller, calls: [
+            {"success": True, "err_msg": "", "gas_used": gas[calls[0]["contract_id"]], "ret": "ok"}]
+        self.magi.rc = 5_000
+        self.exit_pools(count=2)
+        self.assertEqual([r["status"] for r in self.store.exits.values()],
+                         [ms.SKIPPED, ms.BROADCAST])
+
+    def test_unknown_rc_never_holds_an_exit_back(self):
+        for rc in (None, MagiError("read timed out")):
+            with self.subTest(rc=rc):
+                self.setUp()
+                self.magi.rc = rc
+                self.assertNotIn("ALERT", self.exit_pools())
+                self.assertEqual(len(self.sent), 3)
+
+    def test_removals_short_of_rc_do_not_hold_the_withdrawals_back(self):
+        self.magi.rc = 0
+        self.exit_pools(level=ms.FULL_EXIT, balances={"hbd": 9_000, "hive": 2_500})
+        self.assertEqual([op for op, _ in self.sent], ["vsc.withdraw", "vsc.withdraw"])
+
+    def test_a_shadow_run_shows_an_rc_shortage(self):
+        self.magi.rc = 0
+        self.assertIn("ALERT: Magi exit RC short", self.exit_pools(act=False))
+        self.assertEqual({r["status"] for r in self.store.exits.values()}, {ms.SKIPPED})
+        self.assertEqual(self.sent, [])
 
     def test_refused_dry_run_is_skipped(self):
         self.magi.refuse_dry_run = "pool paused"
@@ -1868,6 +2052,13 @@ class DBTests(unittest.TestCase):
         in_flight, logged = ms.recent_exit_targets(self.conn, NOW)
         self.assertEqual(in_flight, {(ms.STEP_REMOVE, POOL), (ms.STEP_REMOVE, "p1")})
         self.assertEqual(logged, {(ms.STEP_REMOVE, ROUTER), (ms.STEP_WITHDRAW, "hbd")})
+
+    def test_last_exit_reason_reads_the_newest_row_of_the_target(self):
+        self.assertIsNone(ms.last_exit_reason(self.conn, ms.STEP_REMOVE, POOL))
+        for target, reason in ((POOL, "old"), (POOL, "RC short: 0"), ("p1", "other")):
+            ms.insert_exit_row(self.conn, ms.ExitStep(ms.STEP_REMOVE, target, "1", ms.SKIPPED,
+                                                      reason), ms.EXIT_POOL, NOW)
+        self.assertEqual(ms.last_exit_reason(self.conn, ms.STEP_REMOVE, POOL), "RC short: 0")
 
     def test_exit_rows_carry_the_op_and_body(self):
         row_id = self.insert(ms.PENDING)

@@ -24,6 +24,7 @@ import dataset
 from nectar import Hive
 from nectar.nodelist import NodeList
 
+from hivesbi.pacing import pace_broadcasts
 from hivesbi.storage import (
     AccountsDB,
     AuditDB,
@@ -164,6 +165,7 @@ def make_hive(
     condenser: bool = False,
     **kwargs,
 ) -> Hive:
+    """Build a Hive client whose broadcasts are paced per account (hivesbi.pacing)."""
     nodes = make_nodes()
     node_list = (
         nodes.get_nodes(hive=cfg["hive_blockchain"])
@@ -176,7 +178,7 @@ def make_hive(
         hive_args["keys"] = keys
     if condenser:
         hive_args["use_condenser"] = True
-    return Hive(**hive_args)
+    return pace_broadcasts(Hive(**hive_args))
 
 
 def make_storages(db, db2) -> Dict[str, Any]:

@@ -1,5 +1,32 @@
 # Changes from bb3ac15046e999e1ad076d84241186135e084757 to HEAD
 
+## Broadcast pacing covers every transaction (ruling of 2026-12-22)
+
+Every transaction of every job now goes out at most once per second per
+account. Before this change, the limit covered only `custom_json` from
+`TokenIssuer`. An exit of seven Magi pools could therefore send seven
+`custom_json` in one block, and Hive rejects the 6th and 7th.
+
+- `make_hive` installs the gate on each client's `finalizeOp`, the one nectar
+  method that every transfer, vote, reply, reward claim and `custom_json`
+  passes through. `throttle_broadcast`, `hold_off_after_block_limit` and their
+  constants moved from `hivesbi/issue.py` to `hivesbi/pacing.py`. The interval
+  stays 1 second, and the hold-off after a block-limit rejection stays 6
+  seconds, now for every job.
+- `TokenIssuer`'s own gate on `custom_json` no longer paces. It only marks
+  whether an error came before the broadcast. An issuance waits once, as
+  before.
+- A base-chain HIVE or HBD transfer, such as a refund, is now paced too.
+- The vote, claim, reply and memo-transfer jobs already sleep 3 to 6 seconds
+  after each broadcast, so their run time does not change.
+
+## Memo replay: a failed row counts toward `--limit`
+
+`hsbi_replay.py --limit 1` went on to the next row when the first row raised an
+error. The operator had not checked that row. A failed row now counts, so the
+run stops. [docs/replay_memos.md](docs/replay_memos.md) also covers several
+`transaction_memo` rows for one transfer.
+
 ## LASSECASH cross-pool arbitrage (`hsbi_lassecash_arb.py`)
 
 LASSECASH/HBD trades in two pools on Magi: the LasseCash core contract's own
@@ -144,6 +171,10 @@ clears it; on any other file it pauses one cycle. Reviews are kept in
   at once. The job prints the resume time each run, in its `ALERT:` line.
 - The operator can resume early (`--clear-stop`) or disable trading until
   `--clear-stop` (`--disable-trading`, which also works when nothing is held).
+- An operator command that runs while a cycle reads Magi keeps its effect. The
+  check reads the hold only in its last transaction, under a row lock. Before
+  this fix, the cycle wrote back its copy from the start: a manual hold became
+  a contract-upgrade hold again and ended by itself.
 - Every other hold stays until an operator clears it: a consensus change and
   its withdrawal, an owner change, a risk-list release, nodes that disagree,
   and a failed check. A hold that mixes a contract upgrade with any of these
@@ -159,6 +190,13 @@ to Hive with `vsc.withdraw`. A removal that its dry run refuses, or whose dry
 run fails, or that the price guard skips, does not hold the withdrawals back.
 A bridged asset whose balance cannot be read prints `ALERT: Magi exit: ...
 balance unreadable` and is left out of the cycle; the other steps go out.
+
+Each removal reserves the RC that its dry run needs: 3 times the gas, at least
+4,000 (the measured minimum of a swap) and at most 30,000. The fixed 10,000
+applies only when the dry run reports no gas. An exit of the seven pools of
+2026-12-22 reserves 28,000 RC instead of 70,000. The job reads the available RC
+before it sends. A removal that does not fit is `SKIPPED` with the reason `RC
+short`, and `ALERT: Magi exit RC short` prints when a pool becomes short.
 
 Exit rows settle like trips. A BROADCAST row settles from Magi's verdict. With
 no verdict 30 minutes after the send, and once the transaction has expired, it
@@ -200,6 +238,9 @@ and the router exit would have left them in place.
   read fails, the check prints `ALERT: Magi pool discovery failed` once and
   goes on with the stored pools. The check saves that alert state before
   its later reads, so a cycle that fails later does not repeat the alert.
+  When only the daily full read fails, the check reads from the cursor in the
+  same cycle, still finds new deposits, and prints `ALERT: Magi full pool scan
+  failed` once. The full read stays due until it works.
 - **Only the account's own deposits count.** `findTransaction` by account
   also lists transactions that other keys or accounts signed (on 2026-12-21,
   229 of 621). A deposit counts only when `hive:<account>` is among its
