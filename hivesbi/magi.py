@@ -459,7 +459,7 @@ class MagiClient:
         """
         data = self.query(
             "query($f: FindContractFilter) { findContract(filterOptions: $f) "
-            "{ id code owner creator proposer activation_height } }",
+            "{ id code name description owner creator proposer activation_height } }",
             {"f": {"byId": contract_id}},
         )
         rows = data.get("findContract") or []
@@ -469,7 +469,7 @@ class MagiClient:
         """Return the queued updates of a contract that are still inside the timelock."""
         data = self.query(
             "query($f: FindContractFilter) { findPendingContractUpdates(filterOptions: $f) "
-            "{ id code owner proposer activation_height activation_ts } }",
+            "{ id code description owner proposer activation_height activation_ts } }",
             {"f": {"byId": contract_id}},
         )
         return list(data.get("findPendingContractUpdates") or [])

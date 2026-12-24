@@ -1,5 +1,43 @@
 # Changes from bb3ac15046e999e1ad076d84241186135e084757 to HEAD
 
+## Magi full exit: HBD leaves last, and wallet contracts are watched (rulings of 2026-12-24)
+
+These changes answer the fourth review of PR #146. No schema changes.
+
+- **`ALERT: Magi exit RC short` prints every cycle** while a pool removal is
+  short of RC. The line names the HBD to add on Magi. Before, the job derived
+  "already alerted" from the exit log. It could repeat for 6 hours in one case
+  and stay silent for a second shortage.
+- **HBD leaves Magi last on a full exit.** HBD provides the RC of the other
+  steps. It now waits until no pool holds LP, HIVE is gone, and no bridged
+  balance over `min_fee_exit_value_hbd` waits for a manual withdrawal. Before,
+  a skipped removal let HBD go, and the removal then had less RC.
+- **A full exit has a time window.** The hold stores its end in `exit_by`: 48
+  hours for a wallet-contract update, 1 hour for any other `full_exit`
+  finding, counted from the last completed check. In the last cycle before the
+  end, the job sends the removals, HIVE and HBD, whatever still fails. A hold
+  saved at `full_exit` before this change has no window, so its HBD does not
+  wait.
+- **The check watches the wallet contracts** (`magi_safety.wallet_contracts`):
+  the BTC mapping contract, the EVM bridge, and the Ethereum proof verifier. A
+  queued update goes to the risk check with the diff of its source. It sets
+  `full_exit` unless the verdict is `unchanged` or `decreased` with at least
+  medium confidence. **With `magi_risk_assessment.enabled` off, every new code
+  version sets `full_exit`.** An owner change does too.
+- **A node release on a `full_exit` risk-list file sets `full_exit` when nobody
+  can assess it.** Those files secure HIVE and HBD on Magi. Before, such a
+  release set `exit_all_pools`, and HBD stayed there. A release that cannot be
+  read counts too. **With `magi_risk_assessment.enabled` off, every release on
+  such a file sets `full_exit`.** BTC, ETH and USDC still leave only at the high
+  confidence bar.
+- A change to a pool or the router still never sets `full_exit`.
+- **`--accept-baseline` keeps its effect** when a running cycle reads Magi. The
+  check reads the baseline after the Magi reads.
+- `magi_exit_log` holds back a repeated `SHADOW` or `SKIPPED` row per status, so
+  a step that changes from waiting to going out is logged at once.
+- `docs/magi_ops.md` corrects five statements about settings, and has a new
+  section 4.6 on wallet contracts.
+
 ## Broadcast pacing covers every transaction (ruling of 2026-12-22)
 
 Every transaction of every job now goes out at most once per second per
@@ -154,9 +192,9 @@ height, RC or transaction limit stops trading; a held pool or the router named
 on a changed line pulls liquidity. Files on the risk lists go to Claude
 (`claude-opus-5-5`, effort high, structured output, server-side refusal
 fallback on). The verdict can only add safety: only a high-confidence
-"increased" on a bridge, vault or consensus file allows leaving Magi; an
-unclear or failed check pulls pool liquidity on execution files and stops
-trading elsewhere. An "unchanged" or "decreased" verdict, at any confidence,
+"increased" on a bridge, vault or consensus file allows a paid exit; an
+unclear or failed check leaves Magi without paid exits on those files, pulls
+pool liquidity on execution files and stops trading elsewhere. An "unchanged" or "decreased" verdict, at any confidence,
 stops trading on a release that touches a risk-list file, until an operator
 clears it; on any other file it pauses one cycle. Reviews are kept in
 `magi_risk_review`; a failed one is retried after 10 minutes.
@@ -172,7 +210,7 @@ clears it; on any other file it pauses one cycle. Reviews are kept in
 - The operator can resume early (`--clear-stop`) or disable trading until
   `--clear-stop` (`--disable-trading`, which also works when nothing is held).
 - An operator command that runs while a cycle reads Magi keeps its effect. The
-  check reads the hold only in its last transaction, under a row lock. Before
+  check reads the baseline after those reads, and the hold only in its last transaction, under a row lock. Before
   this fix, the cycle wrote back its copy from the start: a manual hold became
   a contract-upgrade hold again and ended by itself.
 - Every other hold stays until an operator clears it: a consensus change and
@@ -185,9 +223,9 @@ clears it; on any other file it pauses one cycle. Reviews are kept in
 Pool liquidity comes out first (`remove_liquidity` for the account's whole LP,
 dry-run first, skipped for a cycle if the pool's price moved more than 5% since
 the last cycle, because the call takes no minimum out). On a full exit, once no
-pool removal goes out in the cycle, HBD (keeping 1 HBD for RC) and HIVE go back
-to Hive with `vsc.withdraw`. A removal that its dry run refuses, or whose dry
-run fails, or that the price guard skips, does not hold the withdrawals back.
+pool removal goes out in the cycle, HIVE goes back to Hive with
+`vsc.withdraw`. HBD (keeping 1 HBD for RC) follows when every other step is
+done, or in the last cycle before the time window ends (ruling of 2026-12-24).
 A bridged asset whose balance cannot be read prints `ALERT: Magi exit: ...
 balance unreadable` and is left out of the cycle; the other steps go out.
 
@@ -196,7 +234,8 @@ Each removal reserves the RC that its dry run needs: 3 times the gas, at least
 applies only when the dry run reports no gas. An exit of the seven pools of
 2026-12-22 reserves 28,000 RC instead of 70,000. The job reads the available RC
 before it sends. A removal that does not fit is `SKIPPED` with the reason `RC
-short`, and `ALERT: Magi exit RC short` prints when a pool becomes short.
+short`, and `ALERT: Magi exit RC short` prints every cycle while a pool is
+short.
 
 Exit rows settle like trips. A BROADCAST row settles from Magi's verdict. With
 no verdict 30 minutes after the send, and once the transaction has expired, it

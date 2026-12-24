@@ -147,7 +147,11 @@ Production runs these in order each cycle (see `sbirunner.sh`):
     pulls liquidity and leaves Magi when watched contracts, the node release or
     consensus change; exits sign only with `magi_safety.act`. A change to one pool's
     contract empties that pool (`exit_pool`); a router or contract-execution change
-    empties every pool the account holds LP in (`exit_all_pools`). The check finds
+    empties every pool the account holds LP in (`exit_all_pools`). A queued update of
+    a wallet contract (it holds the bridged BTC, ETH or USDC) that is not clearly
+    safe leaves Magi (`full_exit`), as a consensus change does, and a node release
+    on the `full_exit` risk list that nobody can assess; HBD goes last, or
+    just before the 48-hour or 1-hour window ends. The check finds
     those pools from the account's own Magi deposits and keeps them in
     `magi_positions`; it never exits the LasseCash core pool. Tables:
     `sql/20261216_magi_safety.sql`, `sql/20261221_magi_pool_registry.sql`. A

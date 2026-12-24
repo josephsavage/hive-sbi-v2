@@ -12,8 +12,9 @@ serious:
     exit_all_pools stop, and take it out of every pool the account holds LP in,
                    after a change that reaches every pool (the router, a node
                    release on contract execution)
-    full_exit      stop, empty the pools, send HBD and HIVE home to Hive, and
-                   send BTC/ETH/USDC out when the rules below allow it
+    full_exit      stop, empty the pools, send HIVE home to Hive, send
+                   BTC/ETH/USDC out when the rules below allow it, and send HBD
+                   home last, or before the finding's time window ends
 
 The pools are not a config list. Each cycle the check reads the account's Magi
 transactions, finds the pools it deposited into (router deposits and direct
@@ -28,7 +29,8 @@ The design and every threshold come from the safety addendum Joseph approved
 on 2026-12-16 ("Build it"). The rules, in short:
 
 - What is watched: the code, owner and queued (timelocked) updates of each
-  watched contract; the node release (git commit) and the consensus line,
+  watched contract, the wallet contracts among them (the contracts that hold
+  the BTC, ETH and USDC behind the balances on Magi); the node release (git commit) and the consensus line,
   executor and proposals reported by at least two Magi nodes; the withdrawal
   addresses in config; optionally the node deployment's image tags.
 - The first run records every watched value as the accepted baseline and
@@ -44,6 +46,13 @@ on 2026-12-16 ("Build it"). The rules, in short:
   hold manual (--disable-trading). Every other hold, including a consensus
   change (Magi applies it about an hour after it merges) and its withdrawal,
   stays until an operator clears it.
+- A node release on the code that secures HIVE and HBD (the full_exit risk
+  list) sets full_exit when nobody can assess it (ruling of 2026-12-24).
+- A queued update of a wallet contract is reviewed for the safety of the funds
+  (ruling of 2026-12-24). It sets full_exit when the review expects the safety
+  to degrade, or when nobody can assess it (no source commit, no readable
+  diff, no verdict, a new owner). A change to a pool or the router never sets
+  full_exit: leaving Magi does not make those funds safer.
 - Hard rules decide most changes on their own (see the tables below). A node
   release is also read file by file: tests and docs are logged only; files on
   the risk lists go to a Claude risk check (claude-opus-5-5, effort high,
@@ -63,6 +72,11 @@ on 2026-12-16 ("Build it"). The rules, in short:
   (priced from that asset's HBD pool on Magi) and the fee is under 5%. HBD and
   HIVE go back to Hive on any full exit. Custom tokens (LASSECASH) never
   bridge out.
+- HBD on Magi provides the RC that the other exit steps need, so HBD leaves
+  last (ruling of 2026-12-24): after every pool reads empty, HIVE is gone and
+  no bridged balance over the bar waits. When a step keeps failing, HBD and
+  HIVE leave in the last cycle before the time window ends: 48 hours for a
+  queued wallet-contract update, 1 hour for any other full_exit finding.
 
 Two findings from the source reading are built in:
 
@@ -123,7 +137,18 @@ LEVEL_NAMES = {
 ROLE_LASSECASH = "lassecash"   # LasseCash core and token: stop trading; never exit the core pool
 ROLE_POOL = "pool"             # a pool the account holds liquidity in: leave it
 ROLE_ROUTER = "router"         # the dex router: leave every pool
+ROLE_WALLET = "wallet"         # holds bridged funds: wallet_findings() decides stop or full_exit
 ROLE_LEVEL = {ROLE_LASSECASH: STOP, ROLE_POOL: EXIT_POOL, ROLE_ROUTER: EXIT_ALL_POOLS}
+
+# The wallet contracts and the public repository of each one's source
+# (go-vsc-node MainnetConfig oracleParams, read 2026-12-24). HIVE and HBD have
+# no wallet contract: the Hive account vsc.gateway holds them under node code,
+# which the node release review covers.
+DEFAULT_WALLET_CONTRACTS = {
+    "vsc1BdrQ6EtbQ64rq2PkPd21x4MaLnVRcJj85d": "vsc-eco/utxo-mapping",        # BTC
+    "vsc1BqoXD32CWWx9UBfh18TnN7Es85RBut2Uhr": "vsc-eco/account-mapping",     # ETH and USDC
+    "vsc1BhQyZEM73tdE9oafqkwzjD6uSoPLriN68z": "vsc-eco/zk-header-verifier",  # proofs for ETH
+}
 
 # Price pools (go-vsc-node MainnetConfig, 2026-12-12; not checked live).
 BTC_HBD_POOL = "vsc1BVb95YKRHAEy24XgRSaW4L6d9vB88AdwjM"
@@ -190,6 +215,7 @@ WITHDRAW_JSON_ID = "vsc.withdraw"
 REMOVE_RC_LIMIT = 10_000
 REMOVE_RC_FLOOR = SWAP_RC_LIMIT
 RC_SHORT = "RC short"
+WAITS_FOR = "waits for"
 SHADOW_REPEAT_AFTER = timedelta(hours=6)
 STUCK_EXIT_AGE = timedelta(hours=6)
 NO_VERDICT = "no Magi verdict"
@@ -219,6 +245,14 @@ CANDIDATE_READS = 3
 # after the upgrade lands.
 CONTRACT_UPGRADE_COOLDOWN = timedelta(hours=48)
 RESUME_AFTER_UPGRADE = timedelta(hours=24)
+# How long after the last check before a finding the funds stay safe to move
+# (ruling of 2026-12-24). Magi applies a consensus change about an hour after
+# it merges; a queued contract update waits out CONTRACT_UPGRADE_COOLDOWN.
+CONSENSUS_WINDOW = timedelta(hours=1)
+# A full exit stops waiting when the next check could come after the window
+# ends. The next check is expected after the gap to the last one, and never
+# sooner than this.
+MIN_EXIT_LEAD = timedelta(minutes=15)
 UPGRADE_PARTS = ("code", "pending")
 
 
@@ -245,7 +279,10 @@ class SafetySettings:
         (TOKEN_ID, ROLE_LASSECASH),
         (ALTERA_POOL_ID, ROLE_POOL),
         (ROUTER_ID, ROLE_ROUTER),
+        *((cid, ROLE_WALLET) for cid in DEFAULT_WALLET_CONTRACTS),
     )
+    # ((wallet contract id, "owner/repo" of its source or ""), ...)
+    wallet_sources: tuple = tuple(DEFAULT_WALLET_CONTRACTS.items())
     magi_nodes: tuple = DEFAULT_MAGI_NODES
     min_nodes: int = 2
     node_repo: str = NODE_REPO
@@ -274,7 +311,7 @@ class SafetySettings:
 
     @property
     def never_exit(self):
-        """Contracts the check never removes liquidity from: the LasseCash core and token, the router.
+        """Every watched contract that is not a pool. The check never removes liquidity from these.
 
         The LasseCash core pool pays time-weighted liquidity rewards, so a fast
         exit costs more than it saves (ruling of 2026-12-21).
@@ -298,9 +335,10 @@ class SafetySettings:
 
         The trade pool (lassecash_arb.altera_pool_id) is always a pool.
         magi_safety.pools adds pools to the ones the check finds on chain. An
-        id there that names the LasseCash core, its token or the router is
-        left out: those contracts keep their own role, and the check never
-        exits them.
+        id there that names the LasseCash core, its token, the router or a
+        wallet contract is left out: those contracts keep their own role, and
+        the check never exits them. magi_safety.wallet_contracts adds to
+        DEFAULT_WALLET_CONTRACTS, or changes a source repository there.
         """
         block = cfg.get("magi_safety") or {}
         arb = cfg.get("lassecash_arb") or {}
@@ -309,6 +347,8 @@ class SafetySettings:
             (arb.get("token_id", TOKEN_ID), ROLE_LASSECASH),
             (arb.get("router_id", ROUTER_ID), ROLE_ROUTER),
         ]
+        wallets = {**DEFAULT_WALLET_CONTRACTS, **(block.get("wallet_contracts") or {})}
+        contracts += [(cid, ROLE_WALLET) for cid in wallets if cid not in dict(contracts)]
         never = {cid for cid, _ in contracts}
         trade_pool = arb.get("altera_pool_id", ALTERA_POOL_ID)
         for pool_id in dict.fromkeys([trade_pool, *(block.get("pools") or [])]):
@@ -331,6 +371,7 @@ class SafetySettings:
             act=bool(block.get("act", False)),
             account=arb.get("account", DEFAULT_VOTER),
             contracts=tuple(contracts),
+            wallet_sources=tuple((cid, repo or "") for cid, repo in wallets.items()),
             magi_nodes=tuple(block.get("magi_nodes") or arb.get("magi_nodes") or DEFAULT_MAGI_NODES),
             min_nodes=int(block.get("min_nodes", 2)),
             node_repo=block.get("node_repo", NODE_REPO),
@@ -394,6 +435,9 @@ class Finding:
     # A contract upgrade sets the time (ISO, naive UTC) its hold may end. Empty
     # means a stop or exit from this finding stays until an operator clears it.
     resume_at: str = ""
+    # When the time window of a full_exit finding ends (ISO, naive UTC). HBD
+    # leaves Magi before then, also when another exit step still fails.
+    exit_by: str = ""
 
 
 @dataclass
@@ -404,6 +448,7 @@ class Decision:
     reasons: list = field(default_factory=list)
     manual: bool = False     # only an operator lifts the hold
     resume_at: str = ""      # when a hold that is not manual ends (ISO, naive UTC)
+    exit_by: str = ""        # the earliest exit_by of its full_exit findings
 
     @property
     def trading_allowed(self):
@@ -421,7 +466,7 @@ class Decision:
     def as_hold(self):
         return {"level": self.level, "pools": sorted(self.pools), "paid_exit": self.paid_exit,
                 "reasons": self.reasons[-20:], "manual": self.manual,
-                "resume_at": self.resume_at}
+                "resume_at": self.resume_at, "exit_by": self.exit_by}
 
 
 def most_serious(findings, held=None):
@@ -433,6 +478,7 @@ def most_serious(findings, held=None):
     A finding at stop or above with no resume_at makes the hold manual, and a
     manual hold stays manual. A contract-upgrade finding can only move the
     resume time later. A hold saved before these keys existed is manual.
+    A full_exit finding can only move exit_by earlier.
     """
     decision = Decision()
     if held:
@@ -442,12 +488,15 @@ def most_serious(findings, held=None):
         decision.reasons = list(held.get("reasons") or [])
         decision.manual = bool(held.get("manual", True))
         decision.resume_at = held.get("resume_at") or ""
+        decision.exit_by = held.get("exit_by") or ""
     for finding in findings:
         decision.level = max(decision.level, finding.level)
         if finding.level >= EXIT_POOL:
             decision.pools.update(finding.pools)
         if finding.level == FULL_EXIT and finding.paid_exit:
             decision.paid_exit = True
+        if finding.level == FULL_EXIT and finding.exit_by:
+            decision.exit_by = min(decision.exit_by or finding.exit_by, finding.exit_by)
         if finding.level >= STOP:
             if finding.resume_at:
                 decision.resume_at = max(decision.resume_at, finding.resume_at)
@@ -475,6 +524,8 @@ def level_alert(decision):
         lift = "held until an operator runs --clear-stop"
     else:
         lift = "not held"
+    if decision.level == FULL_EXIT and decision.exit_by:
+        lift += f"; time window ends {decision.exit_by} UTC"
     reason = decision.reasons[-1] if decision.reasons else "no reason recorded"
     return f"ALERT: Magi safety level {decision.name} ({lift}): {reason}"
 
@@ -520,8 +571,9 @@ def level_for_verdict(category, verdict, min_confidence="high"):
       log_only files                       -> none, whatever the verdict
       increased, confidence >= min, on a full-exit file -> full exit (paid exits allowed)
       increased (any other) or unclear/failed:
-          full-exit or contract-execution file -> exit_all_pools (free pool pulls)
-          any other risk file                  -> stop
+          full-exit file          -> full exit, without paid exits
+          contract-execution file -> exit_all_pools (free pool pulls)
+          any other file          -> stop
       unchanged or decreased, at any confidence:
           a file on a risk list                -> stop, until an operator clears it
           any other file                       -> pause (the one-cycle pause any release gets)
@@ -532,6 +584,10 @@ def level_for_verdict(category, verdict, min_confidence="high"):
     anyone who can open a pull request upstream can write, so its verdict
     never lets a release on a risk-list file resume trading (ruling of
     2026-12-18).
+
+    The full-exit files hold the code that secures HIVE and HBD on Magi. A
+    release on them that nobody can assess sends both home (ruling of
+    2026-12-24). BTC, ETH and USDC still need the high bar of paid_exit.
     """
     if category == LOG_ONLY_FILES:
         return NONE, False
@@ -543,7 +599,7 @@ def level_for_verdict(category, verdict, min_confidence="high"):
             CONFIDENCE_RANK.get(confidence, 0) >= CONFIDENCE_RANK[min_confidence]:
         level, paid = FULL_EXIT, True
     elif kind in ("increased", "unclear"):
-        level = EXIT_ALL_POOLS if category in (FULL_EXIT_FILES, EXIT_ALL_POOLS_FILES) else STOP
+        level = {FULL_EXIT_FILES: FULL_EXIT, EXIT_ALL_POOLS_FILES: EXIT_ALL_POOLS}.get(category, STOP)
         paid = False
     else:
         level = STOP if category in RISK_LIST_CATEGORIES else PAUSE
@@ -706,12 +762,13 @@ VERDICT_SCHEMA = {
 }
 
 RISK_SYSTEM_PROMPT = """\
-You review one release of the Magi (VSC) Hive layer-2 node for custody risk to a
-single account. The account holds liquidity in Magi DEX pools (vsc-eco dex
+You review one change to the Magi (VSC) Hive layer-2 chain for custody risk to a
+single account: a node release, or an update of a contract that holds the
+bridged funds. The account holds liquidity in Magi DEX pools (vsc-eco dex
 contracts, swaps through the dex router) and balances of HBD, HIVE and
 bridged BTC, ETH and USDC on Magi.
 
-Decide whether this release raises the risk that the account's funds on Magi
+Decide whether this change raises the risk that the account's funds on Magi
 are lost, frozen, taken, made unwithdrawable, or swapped at a worse price. Look
 for changes to: who can move or mint balances; withdrawal and bridge paths;
 vault, gateway and signer rules; consensus and timelock rules; contract
@@ -733,10 +790,10 @@ the verdict is at least "unclear".
 """
 
 
-def risk_prompt(from_commit, to_commit, files, positions_summary):
-    """The user turn: the release, the account's positions, and the diff of every risk file."""
+def risk_prompt(from_commit, to_commit, files, positions_summary, what="Node repository release"):
+    """The user turn: the change, the account's positions, and the diff of every risk file."""
     parts = [
-        f"Node repository release from commit {from_commit} to {to_commit}.",
+        f"{what} from commit {from_commit} to {to_commit}.",
         f"Account positions: {positions_summary}",
         "Files changed, with the category the operator's risk list gives each:",
     ]
@@ -825,9 +882,17 @@ def http_get(url, timeout=30):
         return response.read().decode("utf-8")
 
 
-def compare_files(repo, from_commit, to_commit, get=http_get):
-    """The files a release changed: [{filename, status, patch}], from GitHub's compare API."""
+def compare_files(repo, from_commit, to_commit, get=http_get, only_ahead=False):
+    """The files a release changed: [{filename, status, patch}], from GitHub's compare API.
+
+    only_ahead=True raises ValueError unless to_commit comes after
+    from_commit. GitHub compares with the common ancestor, so the answer for
+    an older or a diverged commit leaves out the changes that commit undoes.
+    """
     data = json.loads(get(f"https://api.github.com/repos/{repo}/compare/{from_commit}...{to_commit}"))
+    if only_ahead and data.get("status") != "ahead":
+        raise ValueError(f"commit {to_commit} does not follow {from_commit} "
+                         f"(GitHub compare status {data.get('status')!r})")
     files = data.get("files")
     if not isinstance(files, list):
         raise ValueError("compare answer has no file list")
@@ -841,6 +906,22 @@ def raw_file(repo, commit, path, get=http_get):
     return get(f"https://raw.githubusercontent.com/{repo}/{commit}/{path}")
 
 
+def ask_risk_check(risk, risk_check, files, prompt):
+    """(verdict, None) from the risk check, or (None, reason) when it gives none."""
+    reviewed = [f for f in files if f["category"] != LOG_ONLY_FILES]
+    size = sum(len(f.get("patch") or "") for f in reviewed)
+    if not risk.enabled or risk_check is None:
+        return None, "the risk check is off"
+    if any(f.get("patch") is None for f in reviewed):
+        return None, "GitHub left out the diff of a risk file (too large)"
+    if size > risk.max_diff_chars:
+        return None, f"diff is {size} characters, over the {risk.max_diff_chars} limit"
+    try:
+        return risk_check(prompt), None
+    except RiskCheckError as exc:
+        return None, str(exc)
+
+
 def review_release(from_commit, to_commit, safety, risk, positions_summary, get=http_get,
                    risk_check=None):
     """Read one node release and return (findings, record).
@@ -848,9 +929,10 @@ def review_release(from_commit, to_commit, safety, risk, positions_summary, get=
     record is what the review table keeps: status OK when the risk check gave
     a verdict (or was not needed), FAILED otherwise, with the verdict and the
     categories. A failure to read the diff counts as an unclear verdict on a
-    full-exit file: the pools are pulled and trading stops.
+    full-exit file: a full exit, without paid exits.
     """
-    watched = [cid for cid, _ in safety.contracts]
+    # Release files that name a wallet contract get the risk check of their category.
+    watched = [cid for cid, role in safety.contracts if role != ROLE_WALLET]
     record = {"from": from_commit, "to": to_commit, "status": "OK", "verdict": None,
               "category": LOG_ONLY_FILES, "files": [], "error": None}
     try:
@@ -901,20 +983,8 @@ def review_release(from_commit, to_commit, safety, risk, positions_summary, get=
 
     # The risk check, for anything beyond tests and docs.
     if category != LOG_ONLY_FILES:
-        verdict, error = None, None
-        reviewed = [f for f in files if f["category"] != LOG_ONLY_FILES]
-        size = sum(len(f.get("patch") or "") for f in reviewed)
-        if not risk.enabled or risk_check is None:
-            error = "the risk check is off"
-        elif any(f.get("patch") is None for f in reviewed):
-            error = "GitHub left out the diff of a risk file (too large)"
-        elif size > risk.max_diff_chars:
-            error = f"diff is {size} characters, over the {risk.max_diff_chars} limit"
-        else:
-            try:
-                verdict = risk_check(risk_prompt(from_commit, to_commit, files, positions_summary))
-            except RiskCheckError as exc:
-                error = str(exc)
+        verdict, error = ask_risk_check(
+            risk, risk_check, files, risk_prompt(from_commit, to_commit, files, positions_summary))
         level, paid = level_for_verdict(category, verdict, risk.auto_withdraw_min_confidence)
         if verdict is None:
             record.update(status="FAILED", error=error)
@@ -928,6 +998,70 @@ def review_release(from_commit, to_commit, safety, risk, positions_summary, get=
                 f"{to_commit}: {verdict['reasoning']} {verdict['funds_path']}".strip(),
                 paid_exit=paid))
     return findings, record
+
+
+# --- wallet contract updates ---------------------------------------------------------
+def source_commit(description, repo):
+    """The commit that a contract description names for its source repository, or None.
+
+    Magi's deployer writes it as "<repository> <branch> <commit> (...)", for
+    example "utxo-mapping main d930795 (PR #48 interface fee)" (read live on
+    2026-12-24).
+    """
+    name = (repo or "").rsplit("/", 1)[-1]
+    if not name:
+        return None
+    match = re.search(rf"(?<![\w-]){re.escape(name)}\s+\S+\s+([0-9a-f]{{7,40}})\b", description or "")
+    return match.group(1) if match else None
+
+
+def review_wallet_update(contract, queued, repo, risk, positions_summary, get=http_get,
+                         risk_check=None):
+    """Review the source diff of one queued wallet-contract update. Returns (findings, record).
+
+    contract is the active version and queued the update, as MagiClient
+    returns them. No findings means the review expects no harm: a verdict of
+    unchanged or decreased with at least medium confidence. Every other result
+    is a full_exit finding: the review expects the safety of the funds to
+    degrade, or it cannot assess that (ruling of 2026-12-24).
+
+    The review reads the source that the deployer names in the contract's
+    description. It does not prove that the queued bytecode was built from
+    that source.
+    """
+    name = contract.get("name") or contract.get("id")
+    record = {"from": contract.get("code") or "", "to": queued.get("code") or "", "status": "FAILED",
+              "verdict": None, "category": FULL_EXIT_FILES, "files": [], "error": None}
+
+    def unassessed(why):
+        record["error"] = why
+        return [Finding(FULL_EXIT, "wallet contract update cannot be assessed", f"{name}: {why}",
+                        paid_exit=True)], record
+
+    old, new = (source_commit(c.get("description"), repo) for c in (contract, queued))
+    if not old or not new:
+        return unassessed(f"the contract descriptions name no {repo or 'known'} source commit")
+    try:
+        files = compare_files(repo, old, new, get, only_ahead=True)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return unassessed(f"diff unreadable: {exc}")
+    for f in files:
+        f["category"] = LOG_ONLY_FILES if LOG_ONLY_PATTERN.search(f["filename"]) else FULL_EXIT_FILES
+    record["files"] = [(f["filename"], f["category"]) for f in files]
+    if all(f["category"] == LOG_ONLY_FILES for f in files):
+        return unassessed(f"no source change from {old} to {new} explains the new code")
+    verdict, error = ask_risk_check(risk, risk_check, files, risk_prompt(
+        old, new, files, positions_summary,
+        what=f"Update of the wallet contract {name}, which holds bridged funds, in {repo}"))
+    if verdict is None:
+        return unassessed(error)
+    record.update(status="OK", verdict=verdict)
+    detail = f"{name} {new}: {verdict['reasoning']} {verdict['funds_path']}".strip()
+    rule = f"wallet contract risk check: {verdict['verdict']}, {verdict['confidence']} confidence"
+    if verdict["verdict"] in ("unchanged", "decreased") and verdict["confidence"] != "low":
+        print(f"{LOG}: {rule}: {detail}")
+        return [], record
+    return [Finding(FULL_EXIT, rule, detail, paid_exit=True)], record
 
 
 # --- observation -------------------------------------------------------------------
@@ -951,26 +1085,33 @@ def read_contract(magi, contract_id):
     Magi answers findContract for an id it does not hold with no row and no
     error. That answer is a failed read, not a contract change: the check
     pauses and reads again next cycle (ruling of 2026-12-22).
+
+    The queue is read first. An update that lands between the two reads then
+    shows as queued and active, never as neither.
     """
+    queued = magi.pending_contract_updates(contract_id)
     contract = magi.find_contract(contract_id)
     if not contract:
         raise MagiError("Magi returned no record of the contract")
-    return contract, magi.pending_contract_updates(contract_id)
+    return contract, queued
 
 
 def observe(magi, settings, get=http_get):
-    """Read every watched value. Returns (observed {item: value}, findings, unread).
+    """Read every watched value. Returns (observed {item: value}, findings, unread, wallets).
 
     Findings here are the ones that need no baseline: too few nodes, nodes that
     disagree on consensus, processing suspended.
 
     unread is {contract id: reason} for each contract that read_contract()
     could not read. Those contracts have no items in observed, so their
-    baseline stays. A failed pool does not stop the other reads. A failed
-    LasseCash core, token or router ends the contract reads, because check()
-    ends the cycle for it.
+    baseline stays. A failed pool or wallet contract does not stop the other
+    reads. A failed LasseCash core, token or router ends the contract reads,
+    because check() ends the cycle for it.
+
+    wallets is {contract id: (contract, queued updates)} for the wallet
+    contracts, whose descriptions the review of an update needs.
     """
-    observed, findings, unread = {}, [], {}
+    observed, findings, unread, wallets = {}, [], {}, {}
     infos = []
     for url in settings.magi_nodes:
         try:
@@ -998,13 +1139,17 @@ def observe(magi, settings, get=http_get):
             contract, queued = read_contract(magi, cid)
         except MagiError as exc:
             unread[cid] = str(exc)
-            if role != ROLE_POOL:
+            if role not in (ROLE_POOL, ROLE_WALLET):
                 break
             continue
         observed[f"contract:{cid}:code"] = contract.get("code") or ""
         observed[f"contract:{cid}:owner"] = contract.get("owner") or ""
         pending = sorted((p.get("code") or "", int(p.get("activation_height") or 0))
                          for p in queued)
+        if role == ROLE_WALLET:
+            wallets[cid] = (contract, queued)
+            pending = sorted((p.get("code") or "", int(p.get("activation_height") or 0),
+                              p.get("owner") or "") for p in queued)
         observed[f"contract:{cid}:pending"] = json.dumps(pending)
     for asset, _token, address, _fee in settings.bridged:
         if address:
@@ -1016,7 +1161,7 @@ def observe(magi, settings, get=http_get):
             observed["deploy:images"] = json.dumps(images)
         except (urllib.error.URLError, OSError) as exc:
             print(f"{LOG}: deployment file unreadable: {exc}")
-    return observed, findings, unread
+    return observed, findings, unread, wallets
 
 
 def upgrade_resume_at(part, seen, now):
@@ -1029,6 +1174,61 @@ def upgrade_resume_at(part, seen, now):
     if part == "pending" and seen not in ("", "[]"):
         wait += CONTRACT_UPGRADE_COOLDOWN
     return (now + wait).isoformat(timespec="seconds")
+
+
+def window_end(queued, since):
+    """When one queued update takes effect, as ISO naive UTC: the end of its time window.
+
+    since is the last check before the update was seen, so since plus Magi's
+    cooldown is never late. Magi's own estimate counts when it is earlier: the
+    update can be older than the watch on its contract.
+    """
+    ends = since + CONTRACT_UPGRADE_COOLDOWN
+    try:
+        ends = min(ends, datetime.fromisoformat(queued.get("activation_ts") or "").replace(tzinfo=None))
+    except ValueError:
+        pass
+    return ends.isoformat(timespec="seconds")
+
+
+def wallet_findings(item, accepted, seen, known, wallet, now, since, review):
+    """The findings for one changed value of a wallet contract (ruling of 2026-12-24).
+
+    known is the accepted queue of the contract, [(code, height, owner)].
+    wallet is (contract, queued updates). review(queued) returns the
+    findings of review_wallet_update().
+
+    A new queued update sets full_exit when its review does, or when it
+    changes the owner. Otherwise it is a contract upgrade like any other:
+    stop, with a resume_at. The landing of an accepted update is a contract
+    upgrade too. New code or a new owner that no accepted update announced
+    sets full_exit with no time left: the job never reviewed it.
+    """
+    _, cid, part = item.split(":", 2)
+    detail = f"{item}: {accepted!r} -> {seen!r}"
+    upgrade = Finding(STOP, f"{ROLE_WALLET} contract upgrade", detail,
+                      resume_at=upgrade_resume_at(part, seen, now))
+    if part != "pending":
+        announced = {entry[0 if part == "code" else 2] for entry in known}
+        if seen in announced:
+            return [upgrade]
+        return [Finding(FULL_EXIT, f"wallet contract {part} changed without an accepted update", detail,
+                        paid_exit=True, exit_by=now.isoformat(timespec="seconds"))]
+    contract, queued = wallet
+    reviewed = {(code, owner) for code, _, owner in known}
+    findings = []
+    for update in queued:
+        code, owner = update.get("code") or "", update.get("owner") or ""
+        if (code, owner) in reviewed:
+            continue
+        exit_by = window_end(update, since)
+        if owner != (contract.get("owner") or ""):
+            findings.append(Finding(FULL_EXIT, "wallet contract update changes the owner",
+                                    f"{cid}: {contract.get('owner')!r} -> {owner!r}",
+                                    paid_exit=True, exit_by=exit_by))
+        if code != (contract.get("code") or ""):
+            findings += [replace(f, exit_by=exit_by) for f in review(update)]
+    return findings or [upgrade]
 
 
 def change_findings(settings, item, accepted, seen, now):
@@ -1334,6 +1534,7 @@ def alert_unread_contracts(unread, was_unread, observed, settings):
             print(f"{LOG}: contract {cid} still could not be read: {why}")
             continue
         effect = ("the other pools' exits go on" if roles.get(cid) == ROLE_POOL
+                  else "the exits go on" if roles.get(cid) == ROLE_WALLET
                   else "no exit is planned until it reads again")
         print(f"ALERT: Magi contract {cid} ({roles.get(cid)}) could not be read; "
               f"trading pauses and {effect}: {why}")
@@ -1494,25 +1695,26 @@ def dry_run_removals(magi, settings, decision):
 
 
 def rc_short_removals(magi, settings, steps, in_flight):
-    """{pool_id: reason} for each planned removal that the account's available RC does not cover.
+    """({pool_id: reason}, missing RC) for the planned removals that available RC does not cover.
 
     Magi refuses a call whose rc_limit is over the available RC. The removals
     reserve RC in plan order, and one that does not fit leaves the RC to the
     next. in_flight removals are already sent, so they reserve nothing here.
-    Available RC that cannot be read never holds an exit back.
+    Available RC that cannot be read never holds an exit back. missing RC is
+    the need of all planned removals less the available RC, or 0.
     """
     removals = [s for s in steps if s.kind == STEP_REMOVE and s.status != SKIPPED
                 and (s.kind, s.target) not in in_flight]
     if not removals:
-        return {}
+        return {}, 0
     try:
         available = magi.available_rc(settings.account)
     except MagiError as exc:
         print(f"{LOG}: available RC unreadable, exits go on: {exc}")
-        return {}
+        return {}, 0
     if available is None:
         print(f"{LOG}: available RC unknown, exits go on")
-        return {}
+        return {}, 0
     short, left = {}, available
     for step in removals:
         need = step.body["rc_limit"]
@@ -1521,11 +1723,38 @@ def rc_short_removals(magi, settings, steps, in_flight):
         else:
             short[step.target] = (f"{RC_SHORT}: {left} of {available} RC left, need {need}; "
                                   f"retrying next cycle")
-    return short
+    need = sum(step.body["rc_limit"] for step in removals)
+    return short, max(0, need - available)
+
+
+def alert_rc_short(short, missing):
+    """ALERT: in every cycle with a removal short of RC (ruling of 2026-12-24).
+
+    The operator sees the RC status in the newest lines of the journal. HBD on
+    Magi gives 1,000 RC per HBD, so the line names the HBD to add.
+    """
+    if short:
+        print(f"ALERT: Magi exit RC short for {len(short)} pool removal(s), add at least "
+              f"{milli_to_hbd(missing)} HBD on Magi: "
+              + "; ".join(f"{pool_id}: {why}" for pool_id, why in sorted(short.items())))
+
+
+def window_closing(decision, now):
+    """True when a full exit must stop waiting: the next check could come after its window ends.
+
+    decision.check_gap is the time between the last check and this one. A
+    hold saved before exit_by existed has no window left.
+    """
+    if decision.level < FULL_EXIT:
+        return False
+    if not decision.exit_by:
+        return True
+    lead = max(MIN_EXIT_LEAD, getattr(decision, "check_gap", None) or MIN_EXIT_LEAD)
+    return now + lead >= datetime.fromisoformat(decision.exit_by)
 
 
 def plan_exits(decision, positions, previous, balances, bridged, settings, live_status,
-               refused=None, rc_limits=None):
+               refused=None, rc_limits=None, closing=False, unread_lp=()):
     """The exit steps for this cycle's decision. Pure: reads nothing, signs nothing.
 
     positions: {pool_id: read_pool()} for every tracked pool; previous: the
@@ -1536,12 +1765,19 @@ def plan_exits(decision, positions, previous, balances, bridged, settings, live_
     live_status is SHADOW with act off, PENDING with it on. refused:
     {pool_id: reason} for removals that cannot go out this cycle, because
     Magi's dry run refused them or RC is short. rc_limits: {pool_id: rc_limit}
-    from the dry runs.
+    from the dry runs. closing: window_closing(). unread_lp: the pools that
+    could not be read this cycle and held LP in the last reading.
 
-    Pools come out first. HBD and HIVE go home only in a cycle with no pool
-    removal that goes out, so a removal's proceeds go with them next cycle. A
-    removal skipped this cycle (its dry run refused, RC short, or the price
-    guard) pays out nothing, so it does not hold the withdrawals back.
+    Pools come out first. HIVE goes home only in a cycle with no pool removal
+    that goes out, so a removal's proceeds go with it next cycle. A removal
+    skipped this cycle pays out nothing, so it does not hold HIVE back.
+
+    HBD goes last, because it provides the RC of every other step (ruling of
+    2026-12-24). It waits until each other step is confirmed by what the
+    chain shows: no LP in a target pool, no HIVE balance, and no bridged
+    balance that passed every check and needs a manual withdrawal. With
+    closing on nothing waits: HIVE and HBD go out in this cycle, after the
+    removals.
     """
     steps = []
     refused = refused or {}
@@ -1571,17 +1807,20 @@ def plan_exits(decision, positions, previous, balances, bridged, settings, live_
                                   (rc_limits or {}).get(pool_id, REMOVE_RC_LIMIT)))))
     if decision.level < FULL_EXIT:
         return steps
-    if any(s.kind == STEP_REMOVE and s.status != SKIPPED for s in steps):
-        return steps
-    for asset in ("hbd", "hive"):
-        keep = settings.keep_hbd_milli if asset == "hbd" else 0
-        amount = balances.get(asset, 0) - keep
-        if amount <= 0:
-            continue
-        steps.append(ExitStep(STEP_WITHDRAW, asset, milli_to_hbd(amount), live_status,
-                              "full exit: back to Hive", value_milli=amount if asset == "hbd" else None,
-                              op_id=WITHDRAW_JSON_ID,
-                              body=withdraw_body(settings.account, asset, amount)))
+    leaving = any(s.status != SKIPPED for s in steps)
+    waiting = [f"the LP of pool {s.target}" for s in steps]
+    waiting += [f"the LP of pool {pool_id}, which could not be read" for pool_id in sorted(unread_lp)]
+
+    def go_home(asset, amount):
+        return ExitStep(STEP_WITHDRAW, asset, milli_to_hbd(amount), live_status,
+                        "full exit: back to Hive", value_milli=amount if asset == "hbd" else None,
+                        op_id=WITHDRAW_JSON_ID, body=withdraw_body(settings.account, asset, amount))
+
+    hive = balances.get("hive", 0)
+    if hive > 0:
+        waiting.append("the HIVE withdrawal")
+        if closing or not leaving:
+            steps.append(go_home("hive", hive))
     for asset, balance, value, address, fee in bridged:
         if balance <= 0:
             continue
@@ -1605,6 +1844,15 @@ def plan_exits(decision, positions, previous, balances, bridged, settings, live_
         except NotVerified as exc:
             steps.append(ExitStep(STEP_WITHDRAW, asset, str(balance), SKIPPED,
                                   f"ALERT {exc}", value))
+            waiting.append(f"the manual withdrawal of {asset.upper()}")
+    hbd = balances.get("hbd", 0) - settings.keep_hbd_milli
+    if hbd > 0:
+        step = go_home("hbd", hbd)
+        if waiting and not closing:
+            step.status, step.op_id, step.body = SKIPPED, None, None
+            step.reason = (f"{WAITS_FOR} {'; '.join(waiting)}; goes out before the time window "
+                           f"ends at {decision.exit_by} UTC")
+        steps.append(step)
     return steps
 
 
@@ -1803,16 +2051,16 @@ def update_exit_row(conn, row_id, now, **fields):
 
 
 def recent_exit_targets(conn, now):
-    """(in_flight, recently_logged): two sets of (kind, target) pairs.
+    """(in_flight, recently_logged): sets of (kind, target) and (kind, target, status).
 
     in_flight holds unsettled live exits (PENDING, BROADCAST). They block any
     new row for the same step, so a step is never sent twice.
 
     recently_logged holds SHADOW rows and skipped withdrawals younger than
-    SHADOW_REPEAT_AFTER. They block only a new row that would not go out
-    (SHADOW or SKIPPED), so a stopped runner does not fill the table, and a
-    log-only row never holds back a live step. A skipped pool removal is in
-    neither set: it is retried next cycle.
+    SHADOW_REPEAT_AFTER. They block only a new row with the same status, so a
+    long hold does not fill the table, a log-only row never holds back a live
+    step, and a step that changes from waiting to going out is logged at
+    once. A skipped pool removal is in neither set: it is retried next cycle.
     """
     rows = conn.exec_driver_sql(
         "SELECT step, target, status FROM magi_exit_log WHERE status IN (%s, %s) "
@@ -1821,29 +2069,11 @@ def recent_exit_targets(conn, now):
     )
     in_flight, recently_logged = set(), set()
     for step, target, status in rows:
-        (in_flight if status in (PENDING, BROADCAST) else recently_logged).add((step, target))
+        if status in (PENDING, BROADCAST):
+            in_flight.add((step, target))
+        else:
+            recently_logged.add((step, target, status))
     return in_flight, recently_logged
-
-
-def last_exit_reason(conn, kind, target):
-    """The reason of the newest exit row for this step and target, or None."""
-    row = conn.exec_driver_sql(
-        "SELECT reason FROM magi_exit_log WHERE step = %s AND target = %s "
-        "ORDER BY id DESC LIMIT 1", (kind, target)).fetchone()
-    return row[0] if row else None
-
-
-def alert_rc_short(conn, short):
-    """ALERT: when a removal becomes short of RC, not each cycle while it stays so (money-safety.md section 4).
-
-    The last exit row of each pool holds the alerted state, so call this
-    before this cycle's rows go in.
-    """
-    new = [pool_id for pool_id in sorted(short)
-           if not (last_exit_reason(conn, STEP_REMOVE, pool_id) or "").startswith(RC_SHORT)]
-    if new:
-        print(f"ALERT: Magi exit RC short for {len(short)} pool removal(s), add HBD on Magi: "
-              + "; ".join(f"{pool_id}: {short[pool_id]}" for pool_id in new))
 
 
 _EXIT_COLUMNS = ("id", "status", "step", "target", "op_id", "body_json", "trx_id", "created_at",
@@ -1873,9 +2103,10 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
     Reads every watched value, compares it with the accepted baseline, reviews
     any new node release, and records what it saw. A decision of stop or above
     is held in magi_watch until an operator clears it, or, for a hold that
-    comes only from contract upgrades, until its resume time passes. The hold
-    is read only in the last transaction, under a lock: an operator command
-    that ran while this cycle read Magi keeps its effect.
+    comes only from contract upgrades, until its resume time passes. The
+    baseline is read after the Magi reads, and the hold in the last
+    transaction, under a lock: an operator command that ran while this cycle
+    read Magi keeps its effect.
 
     A contract upgrade becomes the accepted baseline at once: its hold carries
     the resume time, and a later upgrade is a new finding that can only move
@@ -1896,15 +2127,21 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
 
     A pool whose contract cannot be read pauses trading and alerts once. The
     other pools' exits go on, and so does that pool's own exit when its state
-    reads. A LasseCash core, token or router that cannot be read ends the
-    cycle with a MagiError, which guarded_check() turns into a pause.
+    reads. A wallet contract that cannot be read pauses trading and alerts
+    once too, and every exit goes on. A LasseCash core, token or router that
+    cannot be read ends the cycle with a MagiError, which guarded_check()
+    turns into a pause.
+
+    A time window starts at the last completed check, not at this one: the
+    change can have come any time since then.
     """
     with db2.engine.begin() as conn:
-        watch = load_watch(conn)
         previous = load_positions(conn, settings.account)
         scan = load_scan(conn)
 
     stored_scan = scan or {}
+    checked_at = stored_scan.get("checked_at")
+    since = min(datetime.fromisoformat(checked_at), now) if checked_at else now
     found, scan = discover_pools(magi, settings, scan, now)
     positions, unreadable, registry = read_tracked_pools(magi, settings, previous, found, scan)
     alert_unreadable(unreadable, stored_scan.get("unreadable") or [])
@@ -1934,25 +2171,29 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
           f"{sum(1 for pos in positions.values() if pos['lp'] > 0)}, unreadable "
           f"{len(unreadable)}")
 
-    observed, findings, unread = observe(magi, settings, get)
+    observed, findings, unread, wallets = observe(magi, settings, get)
     alert_unread_contracts(unread, was_unread, observed, settings)
     scan["unread_contracts"] = {cid: {"exposed": cid in exposed, "new_lp": cid in new_lp}
                                 for cid in unread}
     with db2.engine.begin() as conn:
         save_scan(conn, early_scan_state(stored_scan, scan), now)
-    unread_pools = [cid for cid in unread if cid in settings.pools]
-    if len(unread_pools) < len(unread):
-        raise MagiError("; ".join(f"contract {cid}: {why}" for cid, why in unread.items()
-                                  if cid not in unread_pools))
-    if unread_pools:
-        findings.append(Finding(PAUSE, "pool contract could not be read",
-                                ", ".join(sorted(unread_pools))))
+    roles = dict(settings.contracts)
+    needed = [cid for cid in unread if roles[cid] not in (ROLE_POOL, ROLE_WALLET)]
+    if needed:
+        raise MagiError("; ".join(f"contract {cid}: {unread[cid]}" for cid in needed))
+    if unread:
+        findings.append(Finding(PAUSE, "pool or wallet contract could not be read",
+                                ", ".join(sorted(unread))))
     if unreadable:
         # A failure to read is never a reason to trade.
         findings.append(Finding(PAUSE, "tracked pool could not be read",
                                 ", ".join(sorted(unreadable))))
     balances = magi.account_balances(settings.account)
 
+    # Read here, not at the start: --accept-baseline can run during the reads.
+    with db2.engine.begin() as conn:
+        watch = load_watch(conn)
+    summary = positions_summary(positions, balances)
     first_run = not any(not item.startswith(STATE_PREFIX) for item in watch)
     accept_now = []
     if first_run:
@@ -1961,7 +2202,13 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
     else:
         for item, seen in sorted(observed.items()):
             accepted = (watch.get(item) or {}).get("accepted")
-            if accepted is None and item not in watch:
+            wallet_id = item.split(":")[1] if item.startswith("contract:") else None
+            wallet = wallets.get(wallet_id)
+            if wallet and item == f"contract:{wallet_id}:pending" and item not in watch and \
+                    seen != "[]":
+                # An update that was queued before the watch began is reviewed too.
+                accepted = "[]"
+            elif accepted is None and item not in watch:
                 # A watch item added since the baseline: record it, no finding.
                 accept_now.append((item, seen))
                 continue
@@ -1973,10 +2220,28 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
                     if to_commit in (accepted or "").split(","):
                         continue
                     from_commit = (accepted or "").split(",")[0]
-                    release += _reviewed(db2, from_commit, to_commit, settings, risk, now, get,
-                                         risk_check, positions_summary(positions, balances))
+                    release += _reviewed(
+                        db2, from_commit, to_commit, risk, now,
+                        lambda a=from_commit, b=to_commit: review_release(
+                            a, b, settings, risk, summary, get, risk_check))
                 findings += release
                 if max((f.level for f in release), default=NONE) <= PAUSE:
+                    accept_now.append((item, seen))
+                continue
+            if wallet:
+                known = json.loads((watch.get(f"contract:{wallet_id}:pending") or {})
+                                   .get("accepted") or "[]")
+                repo = dict(settings.wallet_sources).get(wallet_id, "")
+
+                def review(update, contract=wallet[0], repo=repo):
+                    return _reviewed(
+                        db2, contract.get("code") or "", update.get("code") or "", risk, now,
+                        lambda: review_wallet_update(contract, update, repo, risk, summary, get,
+                                                     risk_check))
+
+                changed = wallet_findings(item, accepted, seen, known, wallet, now, since, review)
+                findings += changed
+                if all(f.resume_at for f in changed):
                     accept_now.append((item, seen))
                 continue
             finding = change_findings(settings, item, accepted, seen, now)
@@ -1989,6 +2254,13 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
             if finding.resume_at:
                 accept_now.append((item, seen))
         findings += queued_before_lp(settings, new_lp, observed, watch, now)
+
+    # Every full_exit finding with no window of its own is a consensus change,
+    # a node release or a halt.
+    window = (since + CONSENSUS_WINDOW).isoformat(timespec="seconds")
+    findings = [replace(f, exit_by=window) if f.level == FULL_EXIT and not f.exit_by else f
+                for f in findings]
+    scan["checked_at"] = now.isoformat(timespec="seconds")
 
     with db2.engine.begin() as conn:
         for item, value in observed.items():
@@ -2012,11 +2284,16 @@ def check(db2, magi, settings, risk, now, get=http_get, risk_check=None):
     decision.positions = positions
     decision.previous_positions = previous
     decision.balances = balances
+    decision.check_gap = now - since
+    decision.unread_lp = [pid for pid in unreadable if (previous.get(pid) or {}).get("lp", 0) > 0]
     return decision
 
 
-def _reviewed(db2, from_commit, to_commit, settings, risk, now, get, risk_check, summary):
-    """Findings for one release, from the review table or a new review.
+def _reviewed(db2, from_commit, to_commit, risk, now, review):
+    """Findings for one release or wallet-contract update, from the review table or review().
+
+    review() returns (findings, record). A wallet update is stored under its
+    two code ids.
 
     A failed review is tried again after risk.retry_minutes; until then its
     unclear findings stand. A later verdict only adds: the cycle still takes
@@ -2027,8 +2304,7 @@ def _reviewed(db2, from_commit, to_commit, settings, risk, now, get, risk_check,
     if stored and (stored["status"] == "OK" or
                    now - stored["updated_at"] < timedelta(minutes=risk.retry_minutes)):
         return stored["findings"]
-    findings, record = review_release(from_commit, to_commit, settings, risk, summary, get,
-                                      risk_check)
+    findings, record = review()
     with db2.engine.begin() as conn:
         save_review(conn, record, findings, now)
     return findings
@@ -2072,24 +2348,25 @@ def run_exits(db2, magi, settings, decision, broadcast_op, now):
     bridged = bridged_balances(magi, settings) if decision.level >= FULL_EXIT else []
     live = PENDING if settings.act else SHADOW
     refused, rc_limits = dry_run_removals(magi, settings, decision)
+    closing = window_closing(decision, now)
 
     def plan(held_back):
         return plan_exits(decision, decision.positions, decision.previous_positions,
-                          decision.balances, bridged, settings, live, held_back, rc_limits)
+                          decision.balances, bridged, settings, live, held_back, rc_limits,
+                          closing, getattr(decision, "unread_lp", ()))
 
     steps = plan(refused)
     with db2.engine.begin() as conn:
         in_flight, recently_logged = recent_exit_targets(conn, now)
-    short = rc_short_removals(magi, settings, steps, in_flight)
+    short, missing = rc_short_removals(magi, settings, steps, in_flight)
     if short:
         steps = plan({**refused, **short})
-        with db2.engine.begin() as conn:
-            alert_rc_short(conn, short)
+        alert_rc_short(short, missing)
     for step in steps:
         key = (step.kind, step.target)
         if key in in_flight:
             continue
-        if step.status != PENDING and key in recently_logged:
+        if step.status != PENDING and (*key, step.status) in recently_logged:
             continue
         with db2.engine.begin() as conn:
             row_id = insert_exit_row(conn, step, decision.level, now)

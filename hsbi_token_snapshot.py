@@ -21,7 +21,7 @@ from hivesbi.lassecash import refresh_lassecash_stakers
 
 
 # Pacing against the 5-custom_json-per-block limit is enforced per broadcast in
-# hivesbi.issue.throttle_broadcast. main() used to also sleep BATCH_SLEEP_TIME at
+# hivesbi.pacing.throttle_broadcast. main() used to also sleep BATCH_SLEEP_TIME at
 # each issuance-loop boundary; that was the loop-granular half of the same scheme
 # and is now redundant, so it was removed rather than left adding 6s a cycle.
 TOKEN_PRECISION = Decimal("0.001")
@@ -227,8 +227,8 @@ def issue_balance_tokens(db2, issuer, rationale):
         if amount < TOKEN_PRECISION:
             continue
         # Pacing is not done here: the 5-custom_json-per-block budget belongs to
-        # the issuer account across every loop in the process, so it is enforced
-        # inside TokenIssuer (hivesbi.issue.throttle_broadcast).
+        # the issuer account across every loop in the process, so the client from
+        # make_hive enforces it (hivesbi.pacing.throttle_broadcast).
 
         with db2.engine.begin() as conn:
             pending_count = conn.exec_driver_sql(

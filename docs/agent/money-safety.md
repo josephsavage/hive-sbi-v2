@@ -96,7 +96,8 @@ live job runs again from the top.
   A Magi safety level at stop or above (a held stop, a contract-upgrade hold
   or an exit level) alerts every cycle, and so does each live exit row that
   ends FAILED ([magi-safety-rulings](memory/magi-safety-rulings.md), ruling of
-  2026-12-21).
+  2026-12-21). A pool removal that is short of RC alerts every cycle too (same
+  file, ruling of 2026-12-24).
 - **A new check that no ruling covers alerts when a problem appears or
   changes,** not on every cycle while the problem stands. A repeated alert for
   a standing problem trains the operator to skip `ALERT:` lines. Keep the
