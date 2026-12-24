@@ -588,6 +588,33 @@ class MagiReadTests(unittest.TestCase):
         with self.assertRaises(MagiError):
             magi.contract_calls(CORE_ID, 0, ("x",), page_size=2, max_pages=2)
 
+    def test_account_transactions_reads_calls_and_ledger_dedupes_and_pages(self):
+        deposit = {"id": "t1", "anchr_height": "70", "status": "CONFIRMED",
+                   "required_auths": ["hive:sbi-tokens"],
+                   "ops": [{"type": "call", "data": {"contract_id": "router", "action": "execute",
+                                                     "payload": '{"type":"deposit"}'}},
+                           {"type": "transfer", "data": {"amount": 5}}],
+                   "ledger": [{"to": "contract:router"}, {"to": "contract:pool"}, {"to": None}]}
+        other = {"id": "t2", "anchr_height": 60, "status": "UNCONFIRMED", "ops": [], "ledger": None}
+        magi, post = client({"findTransaction": [deposit, other]}, {"findTransaction": [other]})
+        records = magi.account_transactions(ACCOUNT, 55, page_size=2)
+        self.assertEqual(records, [
+            {"trx_id": "t1", "height": 70, "status": "CONFIRMED", "auths": ["hive:sbi-tokens"],
+             "calls": [("router", "execute", '{"type":"deposit"}')],
+             "ledger_to": ["contract:router", "contract:pool"]},
+            {"trx_id": "t2", "height": 60, "status": "UNCONFIRMED", "auths": [], "calls": [],
+             "ledger_to": []},
+        ])
+        self.assertIn("required_auths", post.calls[0]["query"])
+        self.assertEqual([(c["variables"]["a"], c["variables"]["f"], c["variables"]["o"])
+                          for c in post.calls], [("hive:sbi-tokens", 55, 0), ("hive:sbi-tokens", 55, 2)])
+
+    def test_account_transactions_stops_a_runaway_listing(self):
+        page = {"findTransaction": [{"id": f"t{i}", "ops": []} for i in range(2)]}
+        magi, _ = client(page, page)
+        with self.assertRaises(MagiError):
+            magi.account_transactions(ACCOUNT, 0, page_size=2, max_pages=2)
+
 
 # --- the job ----------------------------------------------------------------------
 class FakeMagi:

@@ -28,6 +28,14 @@ spec brings the existing jobs into line with this file.
   `lassecash_arb_log`, exit rows in `magi_exit_log`) work today. Never add a
   broadcast that has no row first. See
   [token-issuance-design-invariants](memory/token-issuance-design-invariants.md).
+- **Two exemptions** (rulings of 2026-12-22): Hive votes and
+  `claim_reward_balance` need no row. A vote moves no money, and a repeat claim
+  moves nothing extra. See
+  [money-safety-alignment-rulings](memory/money-safety-alignment-rulings.md).
+- **One broadcast per second per account.** Build every Hive client with
+  `make_hive`, which paces every transaction (`hivesbi/pacing.py`, ruling of
+  2026-12-22). Do not add a second throttle in a job. See
+  [broadcast-pacing-all-transactions](memory/broadcast-pacing-all-transactions.md).
 - **One row per broadcast attempt.** Each attempt to broadcast a transaction
   inserts a new row. A retry never reuses an earlier row. No new attempt
   starts while a PENDING row for the same intent exists. Store the txid on the
@@ -88,7 +96,8 @@ live job runs again from the top.
   A Magi safety level at stop or above (a held stop, a contract-upgrade hold
   or an exit level) alerts every cycle, and so does each live exit row that
   ends FAILED ([magi-safety-rulings](memory/magi-safety-rulings.md), ruling of
-  2026-12-21).
+  2026-12-21). A pool removal that is short of RC alerts every cycle too (same
+  file, ruling of 2026-12-24).
 - **A new check that no ruling covers alerts when a problem appears or
   changes,** not on every cycle while the problem stands. A repeated alert for
   a standing problem trains the operator to skip `ALERT:` lines. Keep the

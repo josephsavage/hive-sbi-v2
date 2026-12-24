@@ -14,7 +14,7 @@ options:
   --to TO_ACCOUNT       Only entries sent to this account (default:
                         steembasicincome)
   --trx-id TRX_ID       Only reprocess a specific trx_id
-  --limit LIMIT         Optional cap on number of records reprocessed
+  --limit LIMIT         Stop after this many records; a record that fails counts
   --dry-run             Do not persist or issue anything; just log
 """
 
@@ -137,7 +137,7 @@ def main():
         "--limit",
         type=int,
         default=0,
-        help="Optional cap on number of records reprocessed",
+        help="Stop after this many records; a record that fails counts",
     )
     parser.add_argument(
         "--dry-run",
@@ -232,7 +232,9 @@ def main():
                     f"[Error] Failed to reprocess id={row.get('id')} trx_id={row.get('trx_id')} sender={row.get('sender')}: {exc}"
                 )
 
-        if args.limit and processed >= args.limit:
+        # A failed row counts: with --limit 1 the run must never go on to a row
+        # that the operator did not check in the dry run.
+        if args.limit and processed + failed >= args.limit:
             break
 
     print(

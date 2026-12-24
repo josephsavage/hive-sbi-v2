@@ -1,5 +1,70 @@
 # Changes from bb3ac15046e999e1ad076d84241186135e084757 to HEAD
 
+## Magi full exit: HBD leaves last, and wallet contracts are watched (rulings of 2026-12-24)
+
+These changes answer the fourth review of PR #146. No schema changes.
+
+- **`ALERT: Magi exit RC short` prints every cycle** while a pool removal is
+  short of RC. The line names the HBD to add on Magi. Before, the job derived
+  "already alerted" from the exit log. It could repeat for 6 hours in one case
+  and stay silent for a second shortage.
+- **HBD leaves Magi last on a full exit.** HBD provides the RC of the other
+  steps. It now waits until no pool holds LP, HIVE is gone, and no bridged
+  balance over `min_fee_exit_value_hbd` waits for a manual withdrawal. Before,
+  a skipped removal let HBD go, and the removal then had less RC.
+- **A full exit has a time window.** The hold stores its end in `exit_by`: 48
+  hours for a wallet-contract update, 1 hour for any other `full_exit`
+  finding, counted from the last completed check. In the last cycle before the
+  end, the job sends the removals, HIVE and HBD, whatever still fails. A hold
+  saved at `full_exit` before this change has no window, so its HBD does not
+  wait.
+- **The check watches the wallet contracts** (`magi_safety.wallet_contracts`):
+  the BTC mapping contract, the EVM bridge, and the Ethereum proof verifier. A
+  queued update goes to the risk check with the diff of its source. It sets
+  `full_exit` unless the verdict is `unchanged` or `decreased` with at least
+  medium confidence. **With `magi_risk_assessment.enabled` off, every new code
+  version sets `full_exit`.** An owner change does too.
+- **A node release on a `full_exit` risk-list file sets `full_exit` when nobody
+  can assess it.** Those files secure HIVE and HBD on Magi. Before, such a
+  release set `exit_all_pools`, and HBD stayed there. A release that cannot be
+  read counts too. **With `magi_risk_assessment.enabled` off, every release on
+  such a file sets `full_exit`.** BTC, ETH and USDC still leave only at the high
+  confidence bar.
+- A change to a pool or the router still never sets `full_exit`.
+- **`--accept-baseline` keeps its effect** when a running cycle reads Magi. The
+  check reads the baseline after the Magi reads.
+- `magi_exit_log` holds back a repeated `SHADOW` or `SKIPPED` row per status, so
+  a step that changes from waiting to going out is logged at once.
+- `docs/magi_ops.md` corrects five statements about settings, and has a new
+  section 4.6 on wallet contracts.
+
+## Broadcast pacing covers every transaction (ruling of 2026-12-22)
+
+Every transaction of every job now goes out at most once per second per
+account. Before this change, the limit covered only `custom_json` from
+`TokenIssuer`. An exit of seven Magi pools could therefore send seven
+`custom_json` in one block, and Hive rejects the 6th and 7th.
+
+- `make_hive` installs the gate on each client's `finalizeOp`, the one nectar
+  method that every transfer, vote, reply, reward claim and `custom_json`
+  passes through. `throttle_broadcast`, `hold_off_after_block_limit` and their
+  constants moved from `hivesbi/issue.py` to `hivesbi/pacing.py`. The interval
+  stays 1 second, and the hold-off after a block-limit rejection stays 6
+  seconds, now for every job.
+- `TokenIssuer`'s own gate on `custom_json` no longer paces. It only marks
+  whether an error came before the broadcast. An issuance waits once, as
+  before.
+- A base-chain HIVE or HBD transfer, such as a refund, is now paced too.
+- The vote, claim, reply and memo-transfer jobs already sleep 3 to 6 seconds
+  after each broadcast, so their run time does not change.
+
+## Memo replay: a failed row counts toward `--limit`
+
+`hsbi_replay.py --limit 1` went on to the next row when the first row raised an
+error. The operator had not checked that row. A failed row now counts, so the
+run stops. [docs/replay_memos.md](docs/replay_memos.md) also covers several
+`transaction_memo` rows for one transfer.
+
 ## LASSECASH cross-pool arbitrage (`hsbi_lassecash_arb.py`)
 
 LASSECASH/HBD trades in two pools on Magi: the LasseCash core contract's own
@@ -127,9 +192,9 @@ height, RC or transaction limit stops trading; a held pool or the router named
 on a changed line pulls liquidity. Files on the risk lists go to Claude
 (`claude-opus-5-5`, effort high, structured output, server-side refusal
 fallback on). The verdict can only add safety: only a high-confidence
-"increased" on a bridge, vault or consensus file allows leaving Magi; an
-unclear or failed check pulls pool liquidity on execution files and stops
-trading elsewhere. An "unchanged" or "decreased" verdict, at any confidence,
+"increased" on a bridge, vault or consensus file allows a paid exit; an
+unclear or failed check leaves Magi without paid exits on those files, pulls
+pool liquidity on execution files and stops trading elsewhere. An "unchanged" or "decreased" verdict, at any confidence,
 stops trading on a release that touches a risk-list file, until an operator
 clears it; on any other file it pauses one cycle. Reviews are kept in
 `magi_risk_review`; a failed one is retried after 10 minutes.
@@ -144,6 +209,10 @@ clears it; on any other file it pauses one cycle. Reviews are kept in
   at once. The job prints the resume time each run, in its `ALERT:` line.
 - The operator can resume early (`--clear-stop`) or disable trading until
   `--clear-stop` (`--disable-trading`, which also works when nothing is held).
+- An operator command that runs while a cycle reads Magi keeps its effect. The
+  check reads the baseline after those reads, and the hold only in its last transaction, under a row lock. Before
+  this fix, the cycle wrote back its copy from the start: a manual hold became
+  a contract-upgrade hold again and ended by itself.
 - Every other hold stays until an operator clears it: a consensus change and
   its withdrawal, an owner change, a risk-list release, nodes that disagree,
   and a failed check. A hold that mixes a contract upgrade with any of these
@@ -154,11 +223,19 @@ clears it; on any other file it pauses one cycle. Reviews are kept in
 Pool liquidity comes out first (`remove_liquidity` for the account's whole LP,
 dry-run first, skipped for a cycle if the pool's price moved more than 5% since
 the last cycle, because the call takes no minimum out). On a full exit, once no
-pool removal goes out in the cycle, HBD (keeping 1 HBD for RC) and HIVE go back
-to Hive with `vsc.withdraw`. A removal that its dry run refuses, or whose dry
-run fails, or that the price guard skips, does not hold the withdrawals back.
+pool removal goes out in the cycle, HIVE goes back to Hive with
+`vsc.withdraw`. HBD (keeping 1 HBD for RC) follows when every other step is
+done, or in the last cycle before the time window ends (ruling of 2026-12-24).
 A bridged asset whose balance cannot be read prints `ALERT: Magi exit: ...
 balance unreadable` and is left out of the cycle; the other steps go out.
+
+Each removal reserves the RC that its dry run needs: 3 times the gas, at least
+4,000 (the measured minimum of a swap) and at most 30,000. The fixed 10,000
+applies only when the dry run reports no gas. An exit of the seven pools of
+2026-12-22 reserves 28,000 RC instead of 70,000. The job reads the available RC
+before it sends. A removal that does not fit is `SKIPPED` with the reason `RC
+short`, and `ALERT: Magi exit RC short` prints every cycle while a pool is
+short.
 
 Exit rows settle like trips. A BROADCAST row settles from Magi's verdict. With
 no verdict 30 minutes after the send, and once the transaction has expired, it
@@ -182,6 +259,81 @@ hold the resume time and the `--disable-trading` and `--clear-stop` commands.
 A pause prints no `ALERT:` line. `journalctl ... | grep ALERT` shows every held
 stop and exit level.
 
+### Tracked pools and the exit hierarchy (ruling of 2026-12-21)
+
+On 2026-12-21 a queued router upgrade set the old `exit_altera` level. That
+level emptied only the pools in `magi_safety.pools`, which listed the Altera
+pool alone. The account held LP in seven pools, because the operator adds
+liquidity through the router. The check did not watch the other six pools,
+and the router exit would have left them in place.
+
+- **The pools come from the chain.** Each cycle the check reads the account's
+  new Magi transactions (`findTransaction` by account, from a cursor in the
+  `magi_watch` row `state:pool_scan`). A router `deposit` names the pool
+  through the ledger. A direct `add_liquidity` names it as the called
+  contract. Every pool found, the trade pool and any `magi_safety.pools` entry
+  become rows in `magi_positions`, which is now the registry of tracked pools
+  (new columns `source`, `first_tx`, `discovered_at`). When the transaction
+  read fails, the check prints `ALERT: Magi pool discovery failed` once and
+  goes on with the stored pools. The check saves that alert state before
+  its later reads, so a cycle that fails later does not repeat the alert.
+  When only the daily full read fails, the check reads from the cursor in the
+  same cycle, still finds new deposits, and prints `ALERT: Magi full pool scan
+  failed` once. The full read stays due until it works.
+- **Only the account's own deposits count.** `findTransaction` by account
+  also lists transactions that other keys or accounts signed (on 2026-12-21,
+  229 of 621). A deposit counts only when `hive:<account>` is among its
+  required (active) auths. All seven pools found that day pass the filter.
+- **One read never loses a pool.** A contract that took a deposit but reads
+  with no assets stays a candidate and is read again each cycle, for up to 3
+  reads. The check reads the whole transaction history again every 24 hours,
+  and then gives each dropped contract 3 more reads (ruling of 2026-12-22).
+  A candidate leaves the scan state only in the transaction that saves its
+  position, so a read that fails later in the cycle never loses it.
+  A router deposit that names no pool prints `ALERT: Magi deposit <trx> names
+  no pool in its ledger` once.
+- **An unreadable pool is skipped, not the whole check** (ruling of
+  2026-12-21, PR #146 review). When one pool's state read fails, or a known
+  pool reads with no assets, the check prints `ALERT: Magi pool <id> could
+  not be read` once, pauses trading, keeps watching that pool's contract with
+  its stored exposure, and plans no removal from it until it reads again. The
+  other pools' exits go on. Before, one failed pool read paused the check and
+  planned no exit at all.
+- **A failed contract read pauses, and never counts as a change** (ruling of
+  2026-12-22, second PR #146 review). Magi answers `findContract` for an
+  unknown id with no row and no error. The check took that answer as empty
+  code and owner, so an empty answer for the router set `exit_all_pools`. Now
+  the check pauses, keeps the baseline and reads again next cycle. It prints
+  `ALERT: Magi contract <id> (<role>) could not be read` once. For a pool, the
+  exits go on. For the LasseCash core, its token or the router, the check
+  ends and plans no exit that cycle.
+- **The exits are a hierarchy.** A change to one pool's contract empties that
+  pool (`exit_pool`). A change that reaches every pool (the router, contract
+  execution in a node release, an unreadable release) empties every tracked
+  pool with LP. That level is renamed `exit_all_pools`. Its stored number is
+  unchanged, so a hold saved before the rename stays at the same level. Its
+  exits now cover every tracked pool with LP, not only the pools in
+  `magi_safety.pools`: with `magi_safety.act` on, the router hold of
+  2026-12-21 removes LP from all seven pools from the second cycle after the
+  deploy. The `risk_paths` key `exit_altera` still reads as `exit_all_pools`.
+- **The LasseCash core pool is never exited.** Its liquidity rewards are
+  time-weighted. A change to the core contract stops trading only. An id of
+  the core, its token or the router in `magi_safety.pools` is ignored.
+- **An update queued before LP appears is a finding.** The check raises
+  `exit_pool` in the cycle where it first sees LP in a pool that has an update
+  queued, also when that update is already the baseline. Before, the check
+  raised nothing until the new code was live.
+- **LP that vanishes in the cycle of a contract change is a finding.** A pool
+  counts as exposed when the account held LP in the last reading, not only
+  when it holds LP now.
+- **A change to a pool without LP is not a finding.** The check still watches
+  the pool and takes the new value as baseline. The trade pool is the
+  exception: a change to it stops trading even without LP.
+- **A pool read for the first time waits one cycle before its removal,** so
+  the price guard has an earlier reading to compare with.
+- `magi_safety.pools` is now `[]` in `config.example.json`. It only adds
+  pools.
+
 ### Switches, schema and operation
 
 - The job runs when `lassecash_arb.enabled` or `magi_safety.enabled` is on;
@@ -197,18 +349,22 @@ stop and exit level.
   `constraints-prod.txt`, and imported only when the check runs.
 - New tables `magi_watch`, `magi_risk_review`, `magi_positions` and
   `magi_exit_log` (`sql/20261216_magi_safety.sql`, `sql/sbi.sql`, the docker
-  init schema).
+  init schema). `sql/20261221_magi_pool_registry.sql` adds the registry
+  columns to `magi_positions`.
 - `python3 hsbi_lassecash_arb.py --accept-baseline` accepts every value last
   seen; `--clear-stop` lifts a held stop or exit; `--disable-trading` holds a
   stop that only `--clear-stop` lifts.
 - `hivesbi/magi.py` gains `node_info`, `find_contract`,
-  `pending_contract_updates` and `account_balances`.
+  `pending_contract_updates`, `account_balances` and `account_transactions`.
 
 ### Not yet known
 
 - The node GraphQL fields and the `remove_liquidity` and `vsc.withdraw`
   payloads come from go-vsc-node 8fdaff4 and dex-contracts source; no live node
-  could be queried while this was built.
+  could be queried while this was built. On 2026-12-21 a read-only check
+  against `api.okinoko.io` confirmed the `findTransaction` by-account shape,
+  and Magi's dry run accepted `remove_liquidity` for the account's whole LP
+  in each of the seven pools. The `vsc.withdraw` payload is still unverified.
 - If the runner stops completely, nothing alerts: the check only runs inside it.
 - A Claude API outage during a release on a risk file stops trading until an
   operator clears it.

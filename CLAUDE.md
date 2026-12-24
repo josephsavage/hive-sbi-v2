@@ -145,16 +145,30 @@ Production runs these in order each cycle (see `sbirunner.sh`):
     check (`hivesbi/magi_safety.py`, block `magi_safety`, risk check in
     `magi_risk_assessment`, key from `ANTHROPIC_API_KEY`): it pauses, stops, or
     pulls liquidity and leaves Magi when watched contracts, the node release or
-    consensus change; exits sign only with `magi_safety.act`. Tables:
-    `sql/20261216_magi_safety.sql`. A contract-upgrade stop ends 24 hours after the
-    upgrade lands; every other stop or exit stays until an operator clears it.
+    consensus change; exits sign only with `magi_safety.act`. A change to one pool's
+    contract empties that pool (`exit_pool`); a router or contract-execution change
+    empties every pool the account holds LP in (`exit_all_pools`). A queued update of
+    a wallet contract (it holds the bridged BTC, ETH or USDC) that is not clearly
+    safe leaves Magi (`full_exit`), as a consensus change does, and a node release
+    on the `full_exit` risk list that nobody can assess; HBD goes last, or
+    just before the 48-hour or 1-hour window ends. The check finds
+    those pools from the account's own Magi deposits and keeps them in
+    `magi_positions`; it never exits the LasseCash core pool. Tables:
+    `sql/20261216_magi_safety.sql`, `sql/20261221_magi_pool_registry.sql`. A
+    contract-upgrade stop ends 24 hours after the upgrade lands; every other
+    stop or exit stays until an operator clears it.
     Operator: `--accept-baseline`, `--clear-stop`, `--disable-trading`. Runs only
     from the runner, one instance at a time (`lassecash-single-instance.md`).
+    Settings, trip conditions and outcomes: [docs/magi_ops.md](docs/magi_ops.md).
 
 `hsbi_update_curation_rshares.py` and `hsbi_reset_rshares.py` exist but are
 **disabled** in the runner. The blacklist job runs separately on a daily systemd
 timer (`systemd/blacklist.*`). When changing orchestration, update `sbirunner.sh`
 and this list together.
+
+The only script that anyone runs by hand is `hsbi_replay.py`. It is live: read
+[docs/replay_memos.md](docs/replay_memos.md) before you run or change it.
+Deferred work is listed in [docs/Pending_Items.md](docs/Pending_Items.md).
 
 ## Live-operation safety
 

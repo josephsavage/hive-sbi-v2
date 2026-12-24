@@ -41,6 +41,7 @@ from hivesbi.issuance_log import (
     never_reached_chain,
     record_broadcast_error,
 )
+import hivesbi.pacing as pacing
 import hivesbi.parse_hist_op as parse_hist_op_module
 from hivesbi.parse_hist_op import (
     UNIT_CONVERSION_RATIONALE,
@@ -1004,7 +1005,27 @@ class SettledRowShapeTests(DBTestCase):
 
 class BroadcastThrottleTests(unittest.TestCase):
     """The 5-custom_json-per-block budget belongs to the issuer account, not to
-    any one loop, so pacing lives in hivesbi.issue and applies to every path."""
+    any one loop, so pacing lives in hivesbi.pacing and applies to every path.
+    make_hive installs it at finalizeOp; tests/test_pacing.py covers that part."""
+
+    class _FakeHive:
+        """custom_json reaches the chain through finalizeOp, as in nectar."""
+
+        def __init__(self, account, log, chain_error=None):
+            self.account, self.log, self.chain_error = account, log, chain_error
+
+        def custom_json(self, *args, **kwargs):
+            return self.finalizeOp({}, {"name": self.account}, "active")
+
+        def finalizeOp(self, ops, account, permission, **kwargs):
+            self.log.append("broadcast")
+            if self.chain_error is not None:
+                raise self.chain_error
+            return {"trx_id": "chain_throttle_test"}
+
+    def _paced_hive(self, account, log, chain_error=None):
+        """A fake Hive client paced as make_hive returns it."""
+        return pacing.pace_broadcasts(self._FakeHive(account, log, chain_error))
 
     def _isolate_throttle_state(self, account):
         """Keep fake-clock values out of module state after the test.
@@ -1015,8 +1036,8 @@ class BroadcastThrottleTests(unittest.TestCase):
         be a genuine multi-second sleep inside the test process.
         """
         for state in (
-            issue_module._last_broadcast_started,
-            issue_module._hold_off_until,
+            pacing._last_broadcast_started,
+            pacing._hold_off_until,
         ):
             state.pop(account, None)
             self.addCleanup(state.pop, account, None)
@@ -1028,19 +1049,19 @@ class BroadcastThrottleTests(unittest.TestCase):
         # Each call reads the clock once to measure the gap (except the first,
         # which has nothing to measure against) and once to stamp the broadcast.
         clock = iter([100.0, 100.2, 101.0, 101.1, 102.0])
-        with patch.object(issue_module.time, "sleep", side_effect=sleeps.append):
-            with patch.object(issue_module.time, "monotonic", lambda: next(clock)):
-                issue_module.throttle_broadcast(account)  # first: no wait
-                issue_module.throttle_broadcast(account)  # 0.2s on: waits 0.8s
-                issue_module.throttle_broadcast(account)  # 0.1s on: waits 0.9s
+        with patch.object(pacing.time, "sleep", side_effect=sleeps.append):
+            with patch.object(pacing.time, "monotonic", lambda: next(clock)):
+                pacing.throttle_broadcast(account)  # first: no wait
+                pacing.throttle_broadcast(account)  # 0.2s on: waits 0.8s
+                pacing.throttle_broadcast(account)  # 0.1s on: waits 0.9s
         # Slow broadcasts pay no extra tax: the round trip counts toward the gap.
         self.assertEqual([round(s, 3) for s in sleeps], [0.8, 0.9])
 
     def test_first_broadcast_for_an_account_does_not_wait(self):
         account = "zz_throttle_fresh"
         self._isolate_throttle_state(account)
-        with patch.object(issue_module.time, "sleep") as slept:
-            issue_module.throttle_broadcast(account)
+        with patch.object(pacing.time, "sleep") as slept:
+            pacing.throttle_broadcast(account)
         slept.assert_not_called()
 
     def test_hold_off_delays_the_next_broadcast_past_the_interval(self):
@@ -1053,17 +1074,17 @@ class BroadcastThrottleTests(unittest.TestCase):
         # Clock reads: stamp the first broadcast, set the hold-off, measure the
         # wait, stamp the second broadcast.
         clock = iter([100.0, 100.5, 100.6, 106.5])
-        with patch.object(issue_module.time, "sleep", side_effect=sleeps.append):
-            with patch.object(issue_module.time, "monotonic", lambda: next(clock)):
-                issue_module.throttle_broadcast(account)
-                issue_module.hold_off_after_block_limit(account)
-                issue_module.throttle_broadcast(account)
+        with patch.object(pacing.time, "sleep", side_effect=sleeps.append):
+            with patch.object(pacing.time, "monotonic", lambda: next(clock)):
+                pacing.throttle_broadcast(account)
+                pacing.hold_off_after_block_limit(account)
+                pacing.throttle_broadcast(account)
         self.assertEqual([round(s, 3) for s in sleeps], [5.9])
 
     # --- the gate is only worth anything if the broadcast paths pass through it --
     #
     # The tests above prove throttle_broadcast spaces its own calls. These pin
-    # where it runs: at the custom_json call, after nectarengine's lookups. A
+    # where it runs: at the broadcast, after nectarengine's lookups. A
     # throttle ahead of the lookups let a slow lookup and then fast lookups put
     # several broadcasts in one block.
 
@@ -1079,14 +1100,9 @@ class BroadcastThrottleTests(unittest.TestCase):
         issuer.account_name = account
         issuer.token_symbol = "HSBIDAO"
 
-        class _FakeHive:
-            def custom_json(self, *args, **kwargs):
-                log.append("custom_json")
-                if chain_error is not None:
-                    raise RuntimeError(chain_error)
-                return {"trx_id": "chain_throttle_test"}
-
-        issuer.hive = _FakeHive()
+        issuer.hive = self._paced_hive(
+            account, log, RuntimeError(chain_error) if chain_error else None
+        )
         issuer._install_broadcast_gate()
 
         class _FakeEngineWallet:
@@ -1104,8 +1120,7 @@ class BroadcastThrottleTests(unittest.TestCase):
 
         class _FakeHiveAccount:
             def transfer(self, *args, **kwargs):
-                log.append("base_chain")
-                return {"trx_id": "chain_throttle_test"}
+                return issuer.hive.finalizeOp({}, {"name": account}, "active")
 
         issuer.engine_wallet = _FakeEngineWallet()
         issuer.hive_account = _FakeHiveAccount()
@@ -1113,38 +1128,39 @@ class BroadcastThrottleTests(unittest.TestCase):
 
     def _record_throttle(self, log):
         return patch.object(
-            issue_module,
+            pacing,
             "throttle_broadcast",
             side_effect=lambda a: log.append(("throttle", a)),
         )
 
-    def test_issue_paces_at_custom_json_after_the_lookups(self):
+    def test_issue_paces_once_at_the_broadcast_after_the_lookups(self):
         account = "zz_throttle_issue"
         log = []
         issuer = self._bare_issuer(account, log)
         with self._record_throttle(log):
             issuer.issue("zz_recipient", 1.5)
-        # Paced after the lookup and before the op goes out.
-        self.assertEqual(log, ["lookup", ("throttle", account), "custom_json"])
+        # Paced after the lookup and before the op goes out, and only once: a
+        # second throttle would double the time that an issuance run takes.
+        self.assertEqual(log, ["lookup", ("throttle", account), "broadcast"])
 
-    def test_engine_transfer_paces_at_custom_json_after_the_lookups(self):
+    def test_engine_transfer_paces_once_at_the_broadcast_after_the_lookups(self):
         account = "zz_throttle_engine_xfer"
         log = []
         issuer = self._bare_issuer(account, log)
         with self._record_throttle(log):
             issuer.transfer("zz_recipient", 1.5, asset_symbol="HSBIDAO")
-        self.assertEqual(log, ["lookup", ("throttle", account), "custom_json"])
+        self.assertEqual(log, ["lookup", ("throttle", account), "broadcast"])
 
-    def test_base_chain_transfer_is_not_paced(self):
-        # HIVE/HBD transfers are not custom_json and carry no per-block limit.
-        # Pacing them would add a second per refund for nothing, so the routing
-        # distinction is pinned here rather than left to a comment.
+    def test_base_chain_transfer_is_paced(self):
+        # Ruling of 2026-12-22: every transaction is subject to the limit of one
+        # broadcast per second, also a HIVE/HBD transfer, which has no per-block
+        # limit of its own.
         account = "zz_throttle_base_xfer"
         log = []
         issuer = self._bare_issuer(account, log)
         with self._record_throttle(log):
             issuer.transfer("zz_recipient", 0.001, asset_symbol="HIVE")
-        self.assertEqual(log, ["base_chain"])
+        self.assertEqual(log, [("throttle", account), "broadcast"])
 
     def test_pacing_survives_a_rebuilt_issuer(self):
         # get_default_token_issuer caches the issuer, and its docstring claims the
@@ -1154,11 +1170,11 @@ class BroadcastThrottleTests(unittest.TestCase):
         self._isolate_throttle_state(account)
         log = []
         clock = iter([100.0, 100.2, 101.0])
-        with patch.object(issue_module.time, "sleep") as slept:
-            with patch.object(issue_module.time, "monotonic", lambda: next(clock)):
+        with patch.object(pacing.time, "sleep") as slept:
+            with patch.object(pacing.time, "monotonic", lambda: next(clock)):
                 self._bare_issuer(account, log).issue("zz_recipient", 1.0)
                 self._bare_issuer(account, log).issue("zz_recipient", 1.0)
-        self.assertEqual(log, ["lookup", "custom_json"] * 2)
+        self.assertEqual(log, ["lookup", "broadcast"] * 2)
         slept.assert_called_once()
         self.assertAlmostEqual(slept.call_args[0][0], 0.8, places=3)
 
@@ -1191,7 +1207,7 @@ class BroadcastThrottleTests(unittest.TestCase):
             issuer.issue("zz_recipient", 1.0)
         self.assertNotIsInstance(caught.exception, issue_module.NotBroadcastError)
         self.assertFalse(never_reached_chain(str(caught.exception)))
-        self.assertNotIn(account, issue_module._hold_off_until)
+        self.assertNotIn(account, pacing._hold_off_until)
 
     def test_block_limit_rejection_sets_the_hold_off(self):
         account = "zz_throttle_block_limit"
@@ -1205,7 +1221,7 @@ class BroadcastThrottleTests(unittest.TestCase):
                 issuer.issue("zz_recipient", 1.0)
         # The rejection passes unchanged: its own text already proves it.
         self.assertNotIsInstance(caught.exception, issue_module.NotBroadcastError)
-        self.assertIn(account, issue_module._hold_off_until)
+        self.assertIn(account, pacing._hold_off_until)
 
     # --- the real nectarengine Wallet must reach the gate -------------------
     #
@@ -1232,18 +1248,11 @@ class BroadcastThrottleTests(unittest.TestCase):
             precision=3,
         )
 
-        class _FakeHive:
-            is_hive = True
-
-            def custom_json(self, *args, **kwargs):
-                if chain_error is not None:
-                    raise chain_error
-                return {"trx_id": "chain_real_wallet"}
-
         issuer = issue_module.TokenIssuer.__new__(issue_module.TokenIssuer)
         issuer.account_name = account
         issuer.token_symbol = "HSBIDAO"
-        issuer.hive = _FakeHive()
+        issuer.hive = self._paced_hive(account, [], chain_error)
+        issuer.hive.is_hive = True
         issuer._install_broadcast_gate()
 
         wallet = engine_wallet_module.Wallet.__new__(engine_wallet_module.Wallet)
@@ -1355,10 +1364,7 @@ class BroadcastThrottleTests(unittest.TestCase):
         self._isolate_throttle_state(account)
         log = []
 
-        class _FakeHive:
-            def custom_json(self, *args, **kwargs):
-                log.append("custom_json")
-                return {"trx_id": "chain_init_test"}
+        hive = self._paced_hive(account, log)
 
         class _FakeEngineWallet:
             def __init__(self, account_name, blockchain_instance=None):
@@ -1380,7 +1386,7 @@ class BroadcastThrottleTests(unittest.TestCase):
                 issue_module, "connect_dbs_cached", return_value=(None, object(), None)
             ),
             patch.object(issue_module, "KeysDB", _FakeKeysDB),
-            patch.object(issue_module, "make_hive", lambda cfg, keys: _FakeHive()),
+            patch.object(issue_module, "make_hive", lambda cfg, keys: hive),
             patch.object(issue_module, "EngineWallet", _FakeEngineWallet),
             patch.object(issue_module, "Account", lambda *a, **kw: object()),
         )
@@ -1392,7 +1398,7 @@ class BroadcastThrottleTests(unittest.TestCase):
         self.assertTrue(issuer._broadcast_gate_installed())
         with self._record_throttle(log):
             issuer.issue("zz_recipient", 1.0)
-        self.assertEqual(log, ["lookup", ("throttle", account), "custom_json"])
+        self.assertEqual(log, ["lookup", ("throttle", account), "broadcast"])
 
     def test_without_the_gate_every_error_passes_unchanged(self):
         # Without the gate, _custom_json_called stays False through a real
@@ -1403,7 +1409,7 @@ class BroadcastThrottleTests(unittest.TestCase):
         issuer = self._bare_issuer(
             account, log, lookup_error=TimeoutError("engine API read timed out")
         )
-        issuer.hive = type(issuer.hive)()  # a Hive instance with no gate
+        issuer.hive = self._paced_hive(account, log)  # paced, but no issuer gate
         with self.assertRaises(TimeoutError) as caught:
             issuer.issue("zz_recipient", 1.0)
         self.assertNotIsInstance(caught.exception, issue_module.NotBroadcastError)

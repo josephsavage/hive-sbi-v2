@@ -76,7 +76,7 @@
   "magi_safety": {
     "enabled": false,
     "act": false,
-    "pools": ["vsc1BrBFAwZ3Mr8L4ijRqT9RPEPvhK9FWDaYSr"],
+    "pools": [],
     "min_nodes": 2,
     "node_repo": "vsc-eco/go-vsc-node",
     "deployment_compose_url": "",
@@ -88,6 +88,11 @@
       "btc": "vsc1BVb95YKRHAEy24XgRSaW4L6d9vB88AdwjM",
       "eth": "vsc1BfKKwFx6uHWMyiaXyjcT8cvMRRfXTvXd6z",
       "usdc": "vsc1Bo8BqNty9d4s1BuadHSJ1Lc3G4fAyzwHpr"
+    },
+    "wallet_contracts": {
+      "vsc1BdrQ6EtbQ64rq2PkPd21x4MaLnVRcJj85d": "vsc-eco/utxo-mapping",
+      "vsc1BqoXD32CWWx9UBfh18TnN7Es85RBut2Uhr": "vsc-eco/account-mapping",
+      "vsc1BhQyZEM73tdE9oafqkwzjD6uSoPLriN68z": "vsc-eco/zk-header-verifier"
     },
     "bridged_assets": {
       "btc": {"token_id": "", "address": "", "fee_estimate_hbd": ""},
